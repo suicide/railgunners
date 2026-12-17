@@ -2,8 +2,8 @@ name: Security
 
 on:
   push:
-    branches-ignore:
-      - dependabot/**
+    branches:
+      - main
   pull_request:
   schedule:
     - cron: "0 6 * * 1"
@@ -12,6 +12,10 @@ on:
 permissions:
   actions: read
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 jobs:
   actionlint:

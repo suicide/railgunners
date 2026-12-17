@@ -65,6 +65,8 @@ The flake now uses `crane` for Rust builds and checks while keeping a pinned Rus
 
 For the closest match to CI-style local results, run Rust commands inside `nix develop`.
 
+CI skips pull requests and pushes to `main` that change only documentation. Run the CI workflow manually from GitHub Actions to force a check.
+
 Basic validation:
 
 ```sh
