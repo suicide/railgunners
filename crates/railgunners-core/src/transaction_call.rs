@@ -21,7 +21,10 @@
 //! keeps commitment hashes and commitment ciphertext entries in their original
 //! array order. Relay actions, V3 shield requests, global bound params, proofs,
 //! and unshield preimages are parsed for strict ABI validation but are not
-//! exposed: this is deliberately not a lossless call serializer.
+//! exposed: this is deliberately not a lossless call serializer. The one
+//! exception is [`Call::relay_adapt_7702_floors`], which reports the
+//! proof-bound gas-price floors and the action gas-limit floor of a
+//! `RelayAdapt7702.execute` call at full ABI width.
 //!
 //! Decoding is ABI-structural. It performs no proof verification, no contract
 //! execution semantics, no destination authorization, and no fee or decryption
@@ -109,11 +112,37 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// Execution floors committed by a `RelayAdapt7702.execute` call.
+///
+/// Both values are read from the decoded calldata at full ABI width. They are
+/// structural facts about the call, not an admission or fee policy.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RelayAdapt7702Floors {
+    proof_min_gas_prices: Vec<u128>,
+    action_min_gas_limit: BigUint,
+}
+
+impl RelayAdapt7702Floors {
+    /// Returns each transaction's proof-bound `uint72 minGasPrice`, in wei,
+    /// in original calldata order.
+    #[must_use]
+    pub fn proof_min_gas_prices(&self) -> &[u128] {
+        &self.proof_min_gas_prices
+    }
+
+    /// Returns the `uint256 minGasLimit` of the call's `ActionData`.
+    #[must_use]
+    pub const fn action_min_gas_limit(&self) -> &BigUint {
+        &self.action_min_gas_limit
+    }
+}
+
 /// A decoded supported transaction call projected onto SDK transaction types.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Call {
     kind: CallKind,
     transactions: Vec<VersionedTransaction>,
+    relay_adapt_7702_floors: Option<RelayAdapt7702Floors>,
 }
 
 impl Call {
@@ -121,6 +150,13 @@ impl Call {
     #[must_use]
     pub const fn kind(&self) -> CallKind {
         self.kind
+    }
+
+    /// Returns the execution floors of a [`CallKind::RelayAdapt7702Execute`]
+    /// call, or `None` for every other call kind.
+    #[must_use]
+    pub const fn relay_adapt_7702_floors(&self) -> Option<&RelayAdapt7702Floors> {
+        self.relay_adapt_7702_floors.as_ref()
     }
 
     /// Returns transaction output projections in original calldata order.
@@ -169,7 +205,11 @@ pub fn decode(input: &[u8]) -> Result<Call, Error> {
         validate_reencoding(&call, arguments)?;
         let transactions = project_v2(&call._transactions)?;
 
-        return Ok(Call { kind: CallKind::V2Transact, transactions });
+        return Ok(Call {
+            kind: CallKind::V2Transact,
+            transactions,
+            relay_adapt_7702_floors: None,
+        });
     }
 
     if selector == abi::relayCall::SELECTOR {
@@ -178,7 +218,7 @@ pub fn decode(input: &[u8]) -> Result<Call, Error> {
         validate_reencoding(&call, arguments)?;
         let transactions = project_v2(&call._transactions)?;
 
-        return Ok(Call { kind: CallKind::V2Relay, transactions });
+        return Ok(Call { kind: CallKind::V2Relay, transactions, relay_adapt_7702_floors: None });
     }
 
     if selector == abi::executeCall::SELECTOR {
@@ -187,7 +227,7 @@ pub fn decode(input: &[u8]) -> Result<Call, Error> {
         validate_reencoding(&call, arguments)?;
         let transactions = project_v3(&call._transactions)?;
 
-        return Ok(Call { kind: CallKind::V3Execute, transactions });
+        return Ok(Call { kind: CallKind::V3Execute, transactions, relay_adapt_7702_floors: None });
     }
 
     if selector == abi_7702::execute_0Call::SELECTOR {
@@ -195,8 +235,14 @@ pub fn decode(input: &[u8]) -> Result<Call, Error> {
             .map_err(|_| Error::MalformedAbi)?;
         validate_reencoding(&call, arguments)?;
         let transactions = project_v2_7702(&call._transactions)?;
+        let relay_adapt_7702_floors =
+            Some(relay_adapt_7702_floors(&call._transactions, &call._actionData));
 
-        return Ok(Call { kind: CallKind::RelayAdapt7702Execute, transactions });
+        return Ok(Call {
+            kind: CallKind::RelayAdapt7702Execute,
+            transactions,
+            relay_adapt_7702_floors,
+        });
     }
 
     if selector == abi_7702::execute_1Call::SELECTOR {
@@ -204,8 +250,14 @@ pub fn decode(input: &[u8]) -> Result<Call, Error> {
             .map_err(|_| Error::MalformedAbi)?;
         validate_reencoding(&call, arguments)?;
         let transactions = project_v2_7702(&call._transactions)?;
+        let relay_adapt_7702_floors =
+            Some(relay_adapt_7702_floors(&call._transactions, &call._actionData));
 
-        return Ok(Call { kind: CallKind::RelayAdapt7702Execute, transactions });
+        return Ok(Call {
+            kind: CallKind::RelayAdapt7702Execute,
+            transactions,
+            relay_adapt_7702_floors,
+        });
     }
 
     Err(Error::UnsupportedSelector { selector })
@@ -227,6 +279,19 @@ fn commitment_from_bytes(
 ) -> Result<NoteCommitment, Error> {
     NoteCommitment::new(BigUint::from_bytes_be(bytes))
         .map_err(|_| Error::InvalidCommitment { transaction_index, commitment_index })
+}
+
+fn relay_adapt_7702_floors(
+    transactions: &[abi_7702::TransactionV2],
+    action_data: &abi_7702::ActionData,
+) -> RelayAdapt7702Floors {
+    RelayAdapt7702Floors {
+        proof_min_gas_prices: transactions
+            .iter()
+            .map(|transaction| transaction.boundParams.minGasPrice.to::<u128>())
+            .collect(),
+        action_min_gas_limit: BigUint::from_bytes_be(&action_data.minGasLimit.to_be_bytes::<32>()),
+    }
 }
 
 /// Projects the 7702 `Transaction[]` field, whose tuple shape is identical to
@@ -565,6 +630,8 @@ mod tests {
         ViewingPublicKey,
     };
 
+    use alloy_primitives::U256;
+
     use super::{CallKind, Error, SELECTOR_LENGTH, abi, abi_7702, decode};
     use crate::{
         NoteReconstructionError, TransactionCommitmentError, V2CiphertextError, V3CiphertextError,
@@ -731,6 +798,91 @@ mod tests {
                 )]
             );
             assert_eq!(transaction.bound_params().commitment_ciphertext().len(), 1);
+
+            let calldata = hex_bytes(&case.calldata);
+            let arguments = &calldata[SELECTOR_LENGTH..];
+            let (prices, limit): (Vec<u128>, U256) =
+                if calldata[..SELECTOR_LENGTH] == abi_7702::execute_0Call::SELECTOR {
+                    let raw = abi_7702::execute_0Call::abi_decode_raw_validate(arguments)
+                        .unwrap_or_else(|error| panic!("current form should decode: {error}"));
+                    (
+                        raw._transactions
+                            .iter()
+                            .map(|t| t.boundParams.minGasPrice.to::<u128>())
+                            .collect(),
+                        raw._actionData.minGasLimit,
+                    )
+                } else {
+                    let raw = abi_7702::execute_1Call::abi_decode_raw_validate(arguments)
+                        .unwrap_or_else(|error| panic!("legacy form should decode: {error}"));
+                    (
+                        raw._transactions
+                            .iter()
+                            .map(|t| t.boundParams.minGasPrice.to::<u128>())
+                            .collect(),
+                        raw._actionData.minGasLimit,
+                    )
+                };
+            let floors = call
+                .relay_adapt_7702_floors()
+                .unwrap_or_else(|| panic!("7702 execute should expose floors"));
+            assert_eq!(floors.proof_min_gas_prices(), prices.as_slice());
+            assert_eq!(
+                floors.action_min_gas_limit(),
+                &BigUint::from_bytes_be(&limit.to_be_bytes::<32>())
+            );
+        }
+    }
+
+    #[test]
+    fn relay_adapt_7702_floors_keep_full_abi_width() {
+        let fixtures = fixtures();
+        let max_uint72 = (1_u128 << 72) - 1;
+        let wide_limit = U256::from(u64::MAX) + U256::from(1_u8) + (U256::from(1_u8) << 200);
+
+        let current = hex_bytes(&fixtures.relay_adapt7702_current.calldata);
+        let mut call =
+            abi_7702::execute_0Call::abi_decode_raw_validate(&current[SELECTOR_LENGTH..])
+                .unwrap_or_else(|error| panic!("current form should decode: {error}"));
+        call._transactions[0].boundParams.minGasPrice = alloy_primitives::Uint::from(max_uint72);
+        call._actionData.minGasLimit = wide_limit;
+        let decoded = decode(&call.abi_encode())
+            .unwrap_or_else(|error| panic!("widened current form should decode: {error}"));
+        let floors = decoded
+            .relay_adapt_7702_floors()
+            .unwrap_or_else(|| panic!("current form should expose floors"));
+        assert_eq!(floors.proof_min_gas_prices(), &[max_uint72]);
+        assert_eq!(
+            floors.action_min_gas_limit(),
+            &BigUint::from_bytes_be(&wide_limit.to_be_bytes::<32>())
+        );
+
+        let legacy = hex_bytes(&fixtures.relay_adapt7702_legacy.calldata);
+        let mut call = abi_7702::execute_1Call::abi_decode_raw_validate(&legacy[SELECTOR_LENGTH..])
+            .unwrap_or_else(|error| panic!("legacy form should decode: {error}"));
+        let second = call._transactions[0].clone();
+        call._transactions[0].boundParams.minGasPrice = alloy_primitives::Uint::from(7_u8);
+        call._transactions.push(second);
+        call._transactions[1].boundParams.minGasPrice = alloy_primitives::Uint::from(max_uint72);
+        let decoded = decode(&call.abi_encode())
+            .unwrap_or_else(|error| panic!("widened legacy form should decode: {error}"));
+        let floors = decoded
+            .relay_adapt_7702_floors()
+            .unwrap_or_else(|| panic!("legacy form should expose floors"));
+        assert_eq!(floors.proof_min_gas_prices(), &[7, max_uint72]);
+    }
+
+    #[test]
+    fn non_7702_calls_expose_no_relay_adapt_7702_floors() {
+        let fixtures = fixtures();
+        for calldata in [
+            &fixtures.v2_accepted.calldata,
+            &fixtures.v2_relay_accepted.calldata,
+            &fixtures.v3_accepted.calldata,
+        ] {
+            let call = decode(&hex_bytes(calldata))
+                .unwrap_or_else(|error| panic!("fixture should decode: {error}"));
+            assert!(call.relay_adapt_7702_floors().is_none());
         }
     }
 
