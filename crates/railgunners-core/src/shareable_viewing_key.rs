@@ -6,7 +6,6 @@ use railgunners_types::{
     PackedSpendingPublicKey, ShareableViewingKeyData, SpendingPublicKey, ViewingPrivateKey,
 };
 use serde::{Deserialize, Serialize};
-use serde_bytes::ByteBuf;
 
 use crate::crypto::{CryptoError, babyjubjub};
 
@@ -54,17 +53,9 @@ impl fmt::Display for ShareableViewingKeyError {
 
 impl std::error::Error for ShareableViewingKeyError {}
 
-#[derive(Debug, Serialize)]
-struct ShareableViewingKeyPayload {
-    #[serde(rename = "vpriv")]
-    viewing_private_key: ByteBuf,
-    #[serde(rename = "spub")]
-    packed_spending_public_key: ByteBuf,
-}
-
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ShareableViewingKeyDecodePayload {
+struct ShareableViewingKeyPayload {
     #[serde(rename = "vpriv")]
     viewing_private_key: ShareableViewingKeyField,
     #[serde(rename = "spub")]
@@ -75,6 +66,18 @@ struct ShareableViewingKeyDecodePayload {
 enum ShareableViewingKeyField {
     Bytes(Vec<u8>),
     Hex(String),
+}
+
+impl Serialize for ShareableViewingKeyField {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match self {
+            Self::Bytes(bytes) => serializer.serialize_bytes(bytes),
+            Self::Hex(hex) => serializer.serialize_str(hex),
+        }
+    }
 }
 
 impl<'de> Deserialize<'de> for ShareableViewingKeyField {
@@ -209,6 +212,9 @@ pub fn unpack_spending_public_key(
 
 /// Encodes a shareable viewing key payload as lowercase hexadecimal `MessagePack`.
 ///
+/// The `vpriv` and `spub` fields are 64-character lowercase hexadecimal strings,
+/// matching the community SDK's `generateShareableViewingKey` output.
+///
 /// # Errors
 ///
 /// Returns an error if `MessagePack` serialization fails unexpectedly.
@@ -216,10 +222,12 @@ pub fn encode_shareable_viewing_key(
     payload: &ShareableViewingKeyData,
 ) -> Result<String, ShareableViewingKeyError> {
     let payload = ShareableViewingKeyPayload {
-        viewing_private_key: ByteBuf::from(payload.viewing_private_key().as_bytes().to_vec()),
-        packed_spending_public_key: ByteBuf::from(
-            payload.packed_spending_public_key().as_bytes().to_vec(),
-        ),
+        viewing_private_key: ShareableViewingKeyField::Hex(encode_hex(
+            payload.viewing_private_key().as_bytes(),
+        )),
+        packed_spending_public_key: ShareableViewingKeyField::Hex(encode_hex(
+            payload.packed_spending_public_key().as_bytes(),
+        )),
     };
     let bytes = rmp_serde::to_vec_named(&payload)
         .map_err(|_| ShareableViewingKeyError::InvalidMessagePack)?;
@@ -228,8 +236,8 @@ pub fn encode_shareable_viewing_key(
 
 /// Decodes a shareable viewing key payload from lowercase hexadecimal `MessagePack`.
 ///
-/// Each key field accepts either 32 raw bytes or the community SDK's 64-character
-/// hexadecimal string encoding.
+/// Each key field accepts either the community SDK's 64-character hexadecimal
+/// string encoding or the legacy raw 32-byte encoding.
 ///
 /// # Errors
 ///
@@ -239,7 +247,7 @@ pub fn decode_shareable_viewing_key(
     payload: &str,
 ) -> Result<ShareableViewingKeyData, ShareableViewingKeyError> {
     let bytes = decode_hex(payload)?;
-    let payload: ShareableViewingKeyDecodePayload =
+    let payload: ShareableViewingKeyPayload =
         rmp_serde::from_slice(&bytes).map_err(|_| ShareableViewingKeyError::InvalidMessagePack)?;
     let viewing_private_key = decode_key_field(
         payload.viewing_private_key,
@@ -259,8 +267,9 @@ pub fn decode_shareable_viewing_key(
 #[cfg(test)]
 mod tests {
     use super::{
-        ShareableViewingKeyError, ShareableViewingKeyPayload, decode_shareable_viewing_key,
-        encode_shareable_viewing_key, pack_spending_public_key, unpack_spending_public_key,
+        ShareableViewingKeyError, ShareableViewingKeyField, ShareableViewingKeyPayload,
+        decode_shareable_viewing_key, encode_shareable_viewing_key, pack_spending_public_key,
+        unpack_spending_public_key,
     };
     use crate::{
         derive_master_public_key, derive_nullifying_key, derive_spending_public_key,
@@ -274,6 +283,7 @@ mod tests {
     use serde_bytes::ByteBuf;
 
     const COMMUNITY_SHAREABLE_VIEWING_KEY: &str = "82a57670726976d94039646134623466306235343933613662613366376466303631316333653038343266376532626233643634306633313362323335663162373563316438306239a473707562d94030346164336335393738653064646561373030613336393932313861333461616336663736303437646661656131323966643530313464636338306534333961";
+    const LEGACY_RAW_SHAREABLE_VIEWING_KEY: &str = "82a57670726976c4209da4b4f0b5493a6ba3f7df0611c3e0842f7e2bb3d640f313b235f1b75c1d80b9a473707562c42004ad3c5978e0ddea700a3699218a34aac6f76047dfaea129fd5014dcc80e439a";
     const COMMUNITY_VIEWING_PRIVATE_KEY: &str =
         "9da4b4f0b5493a6ba3f7df0611c3e0842f7e2bb3d640f313b235f1b75c1d80b9";
     const COMMUNITY_PACKED_SPENDING_PUBLIC_KEY: &str =
@@ -367,8 +377,8 @@ mod tests {
     #[test]
     fn rejects_invalid_packed_spending_public_key() {
         let payload = ShareableViewingKeyPayload {
-            viewing_private_key: ByteBuf::from(vec![7_u8; 32]),
-            packed_spending_public_key: ByteBuf::from(vec![0xFF_u8; 32]),
+            viewing_private_key: ShareableViewingKeyField::Bytes(vec![7_u8; 32]),
+            packed_spending_public_key: ShareableViewingKeyField::Bytes(vec![0xFF_u8; 32]),
         };
         let encoded = hex_encode(
             &rmp_serde::to_vec_named(&payload)
@@ -438,8 +448,8 @@ mod tests {
     #[test]
     fn rejects_invalid_packed_spending_public_key_length() {
         let payload = ShareableViewingKeyPayload {
-            viewing_private_key: ByteBuf::from(vec![7_u8; 32]),
-            packed_spending_public_key: ByteBuf::from(vec![8_u8; 31]),
+            viewing_private_key: ShareableViewingKeyField::Bytes(vec![7_u8; 32]),
+            packed_spending_public_key: ShareableViewingKeyField::Bytes(vec![8_u8; 31]),
         };
         let encoded = hex_encode(
             &rmp_serde::to_vec_named(&payload)
@@ -456,8 +466,8 @@ mod tests {
     #[test]
     fn rejects_invalid_viewing_private_key_length() {
         let payload = ShareableViewingKeyPayload {
-            viewing_private_key: ByteBuf::from(vec![7_u8; 31]),
-            packed_spending_public_key: ByteBuf::from(vec![8_u8; 32]),
+            viewing_private_key: ShareableViewingKeyField::Bytes(vec![7_u8; 31]),
+            packed_spending_public_key: ShareableViewingKeyField::Bytes(vec![8_u8; 32]),
         };
         let encoded = hex_encode(
             &rmp_serde::to_vec_named(&payload)
@@ -479,15 +489,25 @@ mod tests {
         );
         let decoded = decode_shareable_viewing_key(COMMUNITY_SHAREABLE_VIEWING_KEY)
             .unwrap_or_else(|_| panic!("community shareable viewing key should decode"));
-        let raw_encoded = encode_shareable_viewing_key(&expected_payload)
-            .unwrap_or_else(|_| panic!("raw shareable viewing key encoding should succeed"));
-        let raw_decoded = decode_shareable_viewing_key(&raw_encoded)
-            .unwrap_or_else(|_| panic!("raw shareable viewing key decoding should succeed"));
+        let encoded = encode_shareable_viewing_key(&expected_payload)
+            .unwrap_or_else(|_| panic!("shareable viewing key encoding should succeed"));
+
+        assert_eq!(encoded, COMMUNITY_SHAREABLE_VIEWING_KEY);
+        assert_eq!(decoded, expected_payload);
+        assert_eq!(address_for_payload(&decoded), COMMUNITY_EXPECTED_ADDRESS);
+    }
+
+    #[test]
+    fn decodes_legacy_raw_byte_shareable_viewing_key_vector() {
+        let expected_payload = ShareableViewingKeyData::new(
+            ViewingPrivateKey::new(hex_array::<32>(COMMUNITY_VIEWING_PRIVATE_KEY)),
+            PackedSpendingPublicKey::new(hex_array::<32>(COMMUNITY_PACKED_SPENDING_PUBLIC_KEY)),
+        );
+        let decoded = decode_shareable_viewing_key(LEGACY_RAW_SHAREABLE_VIEWING_KEY)
+            .unwrap_or_else(|_| panic!("legacy shareable viewing key should decode"));
 
         assert_eq!(decoded, expected_payload);
-        assert_eq!(raw_decoded, decoded);
         assert_eq!(address_for_payload(&decoded), COMMUNITY_EXPECTED_ADDRESS);
-        assert_eq!(address_for_payload(&raw_decoded), COMMUNITY_EXPECTED_ADDRESS);
     }
 
     #[test]

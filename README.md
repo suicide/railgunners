@@ -154,9 +154,9 @@ Notes:
 Current shareable viewing key commands:
 
 ```sh
-railgunners viewing-key encode --viewing-private-key "67d7d19d00e6e3b3517fe68ac46505dd207df6e8fe3aa06ba3face352e7599ef" --packed-spending-public-key "eb68b98efb30b4c3beccfd1776fb0f92bfaf9fef89bc0c54dd4cb76c21b8741b" --show-secrets --json
-railgunners viewing-key decode --shareable-viewing-key "82a576privc42067d7d19d00e6e3b3517fe68ac46505dd207df6e8fe3aa06ba3face352e7599efa473707562c420eb68b98efb30b4c3beccfd1776fb0f92bfaf9fef89bc0c54dd4cb76c21b8741b" --show-secrets --json
-railgunners viewing-key decode --shareable-viewing-key "82a576privc42067d7d19d00e6e3b3517fe68ac46505dd207df6e8fe3aa06ba3face352e7599efa473707562c420eb68b98efb30b4c3beccfd1776fb0f92bfaf9fef89bc0c54dd4cb76c21b8741b" --chain-type 0 --chain-id 1 --show-secrets --json
+railgunners viewing-key encode --viewing-private-key "9da4b4f0b5493a6ba3f7df0611c3e0842f7e2bb3d640f313b235f1b75c1d80b9" --packed-spending-public-key "04ad3c5978e0ddea700a3699218a34aac6f76047dfaea129fd5014dcc80e439a" --show-secrets --json
+railgunners viewing-key decode --shareable-viewing-key "82a57670726976d94039646134623466306235343933613662613366376466303631316333653038343266376532626233643634306633313362323335663162373563316438306239a473707562d94030346164336335393738653064646561373030613336393932313861333461616336663736303437646661656131323966643530313464636338306534333961" --show-secrets --json
+railgunners viewing-key decode --shareable-viewing-key "82a57670726976d94039646134623466306235343933613662613366376466303631316333653038343266376532626233643634306633313362323335663162373563316438306239a473707562d94030346164336335393738653064646561373030613336393932313861333461616336663736303437646661656131323966643530313464636338306534333961" --chain-type 0 --chain-id 1 --show-secrets --json
 ```
 
 Notes:
@@ -164,6 +164,8 @@ Notes:
 - `viewing-key decode` defaults address derivation to the all-chains `0zk` scope
 - pass both `--chain-type` and `--chain-id` to derive a chain-scoped address instead
 - both `encode` and `decode` require `--show-secrets` because shareable viewing keys contain the viewing private key
+- `viewing-key encode` emits the community SDK format: hex `MessagePack` with `vpriv` and `spub` as 64-character lowercase hex strings
+- `viewing-key decode` also accepts legacy payloads whose key fields are raw 32-byte values
 - decoded output includes packed and unpacked spending public key data, plus derived viewing-key and address fields
 
 ## Status
