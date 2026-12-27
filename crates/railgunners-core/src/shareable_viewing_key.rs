@@ -2,7 +2,9 @@
 
 use core::fmt;
 
-use railgunners_types::{PackedSpendingPublicKey, ShareableViewingKeyData, SpendingPublicKey};
+use railgunners_types::{
+    PackedSpendingPublicKey, ShareableViewingKeyData, SpendingPublicKey, ViewingPrivateKey,
+};
 use serde::{Deserialize, Serialize};
 use serde_bytes::ByteBuf;
 
@@ -34,11 +36,11 @@ impl fmt::Display for ShareableViewingKeyError {
             }
             Self::InvalidViewingPrivateKeyLength(length) => write!(
                 formatter,
-                "invalid viewing private key length: expected 32 bytes, got {length}"
+                "invalid viewing private key field length: expected 32 bytes or 64 hex characters, got {length}"
             ),
             Self::InvalidPackedSpendingPublicKeyLength(length) => write!(
                 formatter,
-                "invalid packed spending public key length: expected 32 bytes, got {length}"
+                "invalid packed spending public key field length: expected 32 bytes or 64 hex characters, got {length}"
             ),
             Self::InvalidPackedSpendingPublicKey => {
                 formatter.write_str("invalid packed spending public key")
@@ -52,13 +54,93 @@ impl fmt::Display for ShareableViewingKeyError {
 
 impl std::error::Error for ShareableViewingKeyError {}
 
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Serialize)]
 struct ShareableViewingKeyPayload {
     #[serde(rename = "vpriv")]
     viewing_private_key: ByteBuf,
     #[serde(rename = "spub")]
     packed_spending_public_key: ByteBuf,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShareableViewingKeyDecodePayload {
+    #[serde(rename = "vpriv")]
+    viewing_private_key: ShareableViewingKeyField,
+    #[serde(rename = "spub")]
+    packed_spending_public_key: ShareableViewingKeyField,
+}
+
+#[derive(Debug)]
+enum ShareableViewingKeyField {
+    Bytes(Vec<u8>),
+    Hex(String),
+}
+
+impl<'de> Deserialize<'de> for ShareableViewingKeyField {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct FieldVisitor;
+
+        impl serde::de::Visitor<'_> for FieldVisitor {
+            type Value = ShareableViewingKeyField;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a byte string or hexadecimal string")
+            }
+
+            fn visit_bytes<E>(self, value: &[u8]) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(ShareableViewingKeyField::Bytes(value.to_vec()))
+            }
+
+            fn visit_byte_buf<E>(self, value: Vec<u8>) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(ShareableViewingKeyField::Bytes(value))
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(ShareableViewingKeyField::Hex(value.to_owned()))
+            }
+
+            fn visit_string<E>(self, value: String) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(ShareableViewingKeyField::Hex(value))
+            }
+        }
+
+        deserializer.deserialize_any(FieldVisitor)
+    }
+}
+
+const KEY_FIELD_LENGTH: usize = 32;
+const KEY_FIELD_HEX_LENGTH: usize = KEY_FIELD_LENGTH * 2;
+
+fn decode_key_field(
+    field: ShareableViewingKeyField,
+    length_error: fn(usize) -> ShareableViewingKeyError,
+) -> Result<[u8; KEY_FIELD_LENGTH], ShareableViewingKeyError> {
+    let bytes = match field {
+        ShareableViewingKeyField::Bytes(bytes) => bytes,
+        ShareableViewingKeyField::Hex(hex) => {
+            if hex.len() != KEY_FIELD_HEX_LENGTH {
+                return Err(length_error(hex.len()));
+            }
+            decode_hex(&hex)?
+        }
+    };
+    bytes.try_into().map_err(|bytes: Vec<u8>| length_error(bytes.len()))
 }
 
 impl From<CryptoError> for ShareableViewingKeyError {
@@ -146,28 +228,29 @@ pub fn encode_shareable_viewing_key(
 
 /// Decodes a shareable viewing key payload from lowercase hexadecimal `MessagePack`.
 ///
+/// Each key field accepts either 32 raw bytes or the community SDK's 64-character
+/// hexadecimal string encoding.
+///
 /// # Errors
 ///
-/// Returns an error if the payload is not valid hex, `MessagePack`, or contains an
-/// invalid packed spending public key.
+/// Returns an error if the payload is not valid hex, `MessagePack`, or contains invalid
+/// key field data.
 pub fn decode_shareable_viewing_key(
     payload: &str,
 ) -> Result<ShareableViewingKeyData, ShareableViewingKeyError> {
     let bytes = decode_hex(payload)?;
-    let payload: ShareableViewingKeyPayload =
+    let payload: ShareableViewingKeyDecodePayload =
         rmp_serde::from_slice(&bytes).map_err(|_| ShareableViewingKeyError::InvalidMessagePack)?;
-    let viewing_private_key = railgunners_types::ViewingPrivateKey::from_slice(
-        &payload.viewing_private_key,
-    )
-    .map_err(|_| {
-        ShareableViewingKeyError::InvalidViewingPrivateKeyLength(payload.viewing_private_key.len())
-    })?;
-    let packed_spending_public_key =
-        PackedSpendingPublicKey::from_slice(&payload.packed_spending_public_key).map_err(|_| {
-            ShareableViewingKeyError::InvalidPackedSpendingPublicKeyLength(
-                payload.packed_spending_public_key.len(),
-            )
-        })?;
+    let viewing_private_key = decode_key_field(
+        payload.viewing_private_key,
+        ShareableViewingKeyError::InvalidViewingPrivateKeyLength,
+    )?;
+    let packed_spending_public_key = decode_key_field(
+        payload.packed_spending_public_key,
+        ShareableViewingKeyError::InvalidPackedSpendingPublicKeyLength,
+    )?;
+    let viewing_private_key = ViewingPrivateKey::new(viewing_private_key);
+    let packed_spending_public_key = PackedSpendingPublicKey::new(packed_spending_public_key);
     unpack_spending_public_key(&packed_spending_public_key)?;
 
     Ok(ShareableViewingKeyData::new(viewing_private_key, packed_spending_public_key))
@@ -179,10 +262,55 @@ mod tests {
         ShareableViewingKeyError, ShareableViewingKeyPayload, decode_shareable_viewing_key,
         encode_shareable_viewing_key, pack_spending_public_key, unpack_spending_public_key,
     };
-    use crate::{derive_master_public_key, derive_nullifying_key, derive_spending_public_key};
-    use railgunners_types::{ShareableViewingKeyData, SpendingPrivateKey, ViewingPrivateKey};
+    use crate::{
+        derive_master_public_key, derive_nullifying_key, derive_spending_public_key,
+        derive_viewing_public_key, encode_railgun_address,
+    };
+    use railgunners_types::{
+        ChainScope, PackedSpendingPublicKey, ShareableViewingKeyData, SpendingPrivateKey,
+        ViewingPrivateKey,
+    };
     use serde::Serialize;
     use serde_bytes::ByteBuf;
+
+    const COMMUNITY_SHAREABLE_VIEWING_KEY: &str = "82a57670726976d94039646134623466306235343933613662613366376466303631316333653038343266376532626233643634306633313362323335663162373563316438306239a473707562d94030346164336335393738653064646561373030613336393932313861333461616336663736303437646661656131323966643530313464636338306534333961";
+    const COMMUNITY_VIEWING_PRIVATE_KEY: &str =
+        "9da4b4f0b5493a6ba3f7df0611c3e0842f7e2bb3d640f313b235f1b75c1d80b9";
+    const COMMUNITY_PACKED_SPENDING_PUBLIC_KEY: &str =
+        "04ad3c5978e0ddea700a3699218a34aac6f76047dfaea129fd5014dcc80e439a";
+    const COMMUNITY_EXPECTED_ADDRESS: &str = "0zk1qyk9nn28x0u3rwn5pknglda68wrn7gw6anjw8gg94mcj6eq5u48tlrv7j6fe3z53lama02nutwtcqc979wnce0qwly4y7w4rls5cq040g7z8eagshxrw5ajy990";
+
+    #[derive(Serialize)]
+    struct FieldPayload<V, S> {
+        #[serde(rename = "vpriv")]
+        viewing_private_key: V,
+        #[serde(rename = "spub")]
+        packed_spending_public_key: S,
+    }
+
+    fn encode_fields<V: Serialize, S: Serialize>(viewing_private_key: V, spub: S) -> String {
+        hex_encode(
+            &rmp_serde::to_vec_named(&FieldPayload {
+                viewing_private_key,
+                packed_spending_public_key: spub,
+            })
+            .unwrap_or_else(|_| panic!("test payload serialization should succeed")),
+        )
+    }
+
+    fn address_for_payload(payload: &ShareableViewingKeyData) -> String {
+        let spending_public_key = unpack_spending_public_key(payload.packed_spending_public_key())
+            .unwrap_or_else(|_| panic!("spending public key unpacking should succeed"));
+        let viewing_public_key = derive_viewing_public_key(payload.viewing_private_key());
+        let nullifying_key = derive_nullifying_key(payload.viewing_private_key())
+            .unwrap_or_else(|_| panic!("nullifying key derivation should succeed"));
+        let master_public_key = derive_master_public_key(&spending_public_key, &nullifying_key)
+            .unwrap_or_else(|_| panic!("master public key derivation should succeed"));
+        encode_railgun_address(1, &master_public_key, ChainScope::AllChains, &viewing_public_key)
+            .unwrap_or_else(|_| panic!("address encoding should succeed"))
+            .as_str()
+            .to_owned()
+    }
 
     #[test]
     fn round_trips_shareable_viewing_key_payload() {
@@ -323,6 +451,138 @@ mod tests {
         );
 
         assert_eq!(error, ShareableViewingKeyError::InvalidPackedSpendingPublicKeyLength(31));
+    }
+
+    #[test]
+    fn rejects_invalid_viewing_private_key_length() {
+        let payload = ShareableViewingKeyPayload {
+            viewing_private_key: ByteBuf::from(vec![7_u8; 31]),
+            packed_spending_public_key: ByteBuf::from(vec![8_u8; 32]),
+        };
+        let encoded = hex_encode(
+            &rmp_serde::to_vec_named(&payload)
+                .unwrap_or_else(|_| panic!("invalid-length payload serialization should succeed")),
+        );
+        let error = expect_err(
+            decode_shareable_viewing_key(&encoded),
+            "invalid viewing key length should fail",
+        );
+
+        assert_eq!(error, ShareableViewingKeyError::InvalidViewingPrivateKeyLength(31));
+    }
+
+    #[test]
+    fn decodes_community_shareable_viewing_key_vector() {
+        let expected_payload = ShareableViewingKeyData::new(
+            ViewingPrivateKey::new(hex_array::<32>(COMMUNITY_VIEWING_PRIVATE_KEY)),
+            PackedSpendingPublicKey::new(hex_array::<32>(COMMUNITY_PACKED_SPENDING_PUBLIC_KEY)),
+        );
+        let decoded = decode_shareable_viewing_key(COMMUNITY_SHAREABLE_VIEWING_KEY)
+            .unwrap_or_else(|_| panic!("community shareable viewing key should decode"));
+        let raw_encoded = encode_shareable_viewing_key(&expected_payload)
+            .unwrap_or_else(|_| panic!("raw shareable viewing key encoding should succeed"));
+        let raw_decoded = decode_shareable_viewing_key(&raw_encoded)
+            .unwrap_or_else(|_| panic!("raw shareable viewing key decoding should succeed"));
+
+        assert_eq!(decoded, expected_payload);
+        assert_eq!(raw_decoded, decoded);
+        assert_eq!(address_for_payload(&decoded), COMMUNITY_EXPECTED_ADDRESS);
+        assert_eq!(address_for_payload(&raw_decoded), COMMUNITY_EXPECTED_ADDRESS);
+    }
+
+    #[test]
+    fn decodes_mixed_key_field_encodings() {
+        let expected_payload = ShareableViewingKeyData::new(
+            ViewingPrivateKey::new(hex_array::<32>(COMMUNITY_VIEWING_PRIVATE_KEY)),
+            PackedSpendingPublicKey::new(hex_array::<32>(COMMUNITY_PACKED_SPENDING_PUBLIC_KEY)),
+        );
+        let viewing_private_key = ByteBuf::from(hex_decode(COMMUNITY_VIEWING_PRIVATE_KEY));
+        let packed_spending_public_key =
+            ByteBuf::from(hex_decode(COMMUNITY_PACKED_SPENDING_PUBLIC_KEY));
+
+        let string_viewing_key =
+            encode_fields(COMMUNITY_VIEWING_PRIVATE_KEY, &packed_spending_public_key);
+        let bytes_viewing_key =
+            encode_fields(&viewing_private_key, COMMUNITY_PACKED_SPENDING_PUBLIC_KEY);
+
+        assert_eq!(
+            decode_shareable_viewing_key(&string_viewing_key)
+                .unwrap_or_else(|_| panic!("mixed viewing key should decode")),
+            expected_payload
+        );
+        assert_eq!(
+            decode_shareable_viewing_key(&bytes_viewing_key)
+                .unwrap_or_else(|_| panic!("mixed viewing key should decode")),
+            expected_payload
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_string_key_fields() {
+        let cases = [
+            (
+                encode_fields(
+                    &COMMUNITY_VIEWING_PRIVATE_KEY[..63],
+                    COMMUNITY_PACKED_SPENDING_PUBLIC_KEY,
+                ),
+                ShareableViewingKeyError::InvalidViewingPrivateKeyLength(63),
+            ),
+            (
+                encode_fields(
+                    format!("{COMMUNITY_VIEWING_PRIVATE_KEY}a"),
+                    COMMUNITY_PACKED_SPENDING_PUBLIC_KEY,
+                ),
+                ShareableViewingKeyError::InvalidViewingPrivateKeyLength(65),
+            ),
+            (
+                encode_fields(
+                    COMMUNITY_VIEWING_PRIVATE_KEY,
+                    &COMMUNITY_PACKED_SPENDING_PUBLIC_KEY[..63],
+                ),
+                ShareableViewingKeyError::InvalidPackedSpendingPublicKeyLength(63),
+            ),
+            (
+                encode_fields(
+                    COMMUNITY_VIEWING_PRIVATE_KEY,
+                    format!("{COMMUNITY_PACKED_SPENDING_PUBLIC_KEY}a"),
+                ),
+                ShareableViewingKeyError::InvalidPackedSpendingPublicKeyLength(65),
+            ),
+            (
+                encode_fields(
+                    format!("{}g", &COMMUNITY_VIEWING_PRIVATE_KEY[..63]),
+                    COMMUNITY_PACKED_SPENDING_PUBLIC_KEY,
+                ),
+                ShareableViewingKeyError::InvalidHex,
+            ),
+            (
+                encode_fields(
+                    COMMUNITY_VIEWING_PRIVATE_KEY,
+                    format!("{}g", &COMMUNITY_PACKED_SPENDING_PUBLIC_KEY[..63]),
+                ),
+                ShareableViewingKeyError::InvalidHex,
+            ),
+            (
+                encode_fields(
+                    format!("0x{COMMUNITY_VIEWING_PRIVATE_KEY}"),
+                    COMMUNITY_PACKED_SPENDING_PUBLIC_KEY,
+                ),
+                ShareableViewingKeyError::InvalidViewingPrivateKeyLength(66),
+            ),
+            (
+                encode_fields(
+                    COMMUNITY_VIEWING_PRIVATE_KEY,
+                    format!("0x{COMMUNITY_PACKED_SPENDING_PUBLIC_KEY}"),
+                ),
+                ShareableViewingKeyError::InvalidPackedSpendingPublicKeyLength(66),
+            ),
+        ];
+
+        for (encoded, expected) in cases {
+            let error =
+                expect_err(decode_shareable_viewing_key(&encoded), "invalid field should fail");
+            assert_eq!(error, expected);
+        }
     }
 
     fn hex_array<const N: usize>(hex: &str) -> [u8; N] {
