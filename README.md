@@ -89,7 +89,7 @@ nix flake check
 nix build .#default
 ```
 
-`nix flake check` currently covers the pinned-toolchain equivalents of `cargo fmt --all --check`, `cargo check --workspace --all-targets --all-features`, `cargo clippy --workspace --all-targets --all-features -- -D warnings`, `cargo test --workspace`, and `cargo deny check`, plus the CLI package build.
+`nix flake check` currently covers the pinned-toolchain equivalents of `cargo fmt --all --check`, `cargo check --workspace --all-targets --all-features`, `cargo clippy --workspace --all-targets --all-features -- -D warnings`, `cargo test --workspace`, and `cargo deny check` (bans, licenses, and sources), plus the CLI package build. The Security workflow runs `cargo deny check advisories` on pushes, pull requests, and its weekly schedule.
 
 ## CLI
 

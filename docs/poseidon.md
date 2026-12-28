@@ -146,37 +146,18 @@ txid interoperability.
 
 ## More Test Vectors
 
-Vector-generation scripts now live under `scripts/poseidon/` so future parity cases can be generated from public reference implementations rather than copied manually.
+The committed fixtures were generated from `@railgun-community/circomlibjs` 0.0.8 and `@railgun-community/engine` 9.5.4, with the Merkle proof fixture taken from the engine's `src/test/test-vector-poi.json`. The generator that produced them lived at `scripts/poseidon/`; it was removed and remains in Git history up to commit `aa7e4d1`.
 
-Install the script dependencies with:
+Committed fixture files:
 
-```sh
-npm install --prefix scripts/poseidon
-```
+- `crates/railgunners-core/testdata/poseidon/circomlibjs.json`
+- `crates/railgunners-core/testdata/poseidon/engine-txid.json`
+- `crates/railgunners-core/testdata/poseidon/engine-txid-merkle-proof.json`
 
-Generate the committed fixtures with:
-
-```sh
-node scripts/poseidon/generate-vectors.mjs
-```
-
-Check that committed fixtures still match the public oracles without rewriting them:
-
-```sh
-node scripts/poseidon/generate-vectors.mjs --check
-```
-
-Current generated fixture files:
-
-- `crates/railgun-core/testdata/poseidon/circomlibjs.json`
-- `crates/railgun-core/testdata/poseidon/engine-txid.json`
-- `crates/railgun-core/testdata/poseidon/engine-txid-merkle-proof.json`
-
-Current generators cover:
+The fixtures cover:
 
 - generic `circomlibjs` Poseidon vectors for curated arities and fixed input families
 - txid-specific vectors that mirror the public engine txid path, including the canonical Merkle zero, padded intermediate hashes, final txid, and txid-leaf hash
+- a txid Merkle proof fixture mirrored from the engine's `src/test/test-vector-poi.json`
 
-Additional committed txid-related fixture data may also be checked in when the source is a stable public engine vector, such as the upstream txid Merkle proof example currently mirrored from `src/test/test-vector-poi.json`.
-
-Any new vectors committed here should still cite the exact public source file they were taken from or the exact script/oracle combination that generated them.
+Any new vectors committed here should still cite the exact public source file they were taken from or the exact oracle combination that generated them.
