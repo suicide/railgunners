@@ -2,6 +2,7 @@
 
 pub mod address;
 pub mod bip39;
+pub mod blinded_commitment;
 pub mod blinding;
 pub mod bound_params_v2;
 pub mod bound_params_v3;

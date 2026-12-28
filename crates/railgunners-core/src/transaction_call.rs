@@ -21,10 +21,14 @@
 //! keeps commitment hashes and commitment ciphertext entries in their original
 //! array order. Relay actions, V3 shield requests, global bound params, proofs,
 //! and unshield preimages are parsed for strict ABI validation but are not
-//! exposed: this is deliberately not a lossless call serializer. The one
-//! exception is [`Call::relay_adapt_7702_floors`], which reports the
-//! proof-bound gas-price floors and the action gas-limit floor of a
-//! `RelayAdapt7702.execute` call at full ABI width.
+//! exposed: this is deliberately not a lossless call serializer. Two
+//! exceptions report calldata facts that the minimal projections omit:
+//! [`Call::v2_transaction_ids`] returns each inner V2 transaction's Railgun
+//! txid and input UTXO tree in calldata order, with txid derivation failures
+//! reported by that accessor rather than by [`decode`], and
+//! [`Call::relay_adapt_7702_floors`] reports the proof-bound gas-price floors
+//! and the action gas-limit floor of a `RelayAdapt7702.execute` call at full
+//! ABI width.
 //!
 //! Decoding is ABI-structural. It performs no proof verification, no contract
 //! execution semantics, no destination authorization, and no fee or decryption
@@ -43,10 +47,14 @@ use core::fmt;
 use alloy_sol_types::{SolCall, SolValue};
 use num_bigint::BigUint;
 use railgunners_types::{
-    DecodedCommitmentCiphertextV2, DecodedCommitmentCiphertextV3, NoteCommitment, TxidVersion,
-    V2Transaction, V2TransactionBoundParams, V3Transaction, V3TransactionBoundParams,
-    V3TransactionBoundParamsLocal, VersionedTransaction,
+    BoundParamsHash, DecodedCommitmentCiphertextV2, DecodedCommitmentCiphertextV3, NoteCommitment,
+    Nullifier, RailgunTxid, TxidVersion, UtxoTreeCoordinate, V2Transaction,
+    V2TransactionBoundParams, V3Transaction, V3TransactionBoundParams,
+    V3TransactionBoundParamsLocal, VersionedTransaction, bn254_scalar_field_modulus,
 };
+use sha3::{Digest, Keccak256};
+
+use crate::{RailgunTxidError, derive_railgun_txid};
 
 /// Supported RAILGUN transaction call kinds.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -112,6 +120,45 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// Error returned when V2 Railgun txid extraction fails for structurally valid calldata.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum V2TransactionIdsError {
+    /// A decoded nullifier value was not a valid BN254 scalar field element.
+    InvalidNullifier {
+        /// Index of the transaction carrying the nullifier.
+        transaction_index: usize,
+        /// Index of the invalid nullifier within the transaction.
+        nullifier_index: usize,
+    },
+    /// A decoded commitment value was not a valid BN254 scalar field element.
+    InvalidCommitment {
+        /// Index of the transaction carrying the commitment.
+        transaction_index: usize,
+        /// Index of the invalid commitment within the transaction.
+        commitment_index: usize,
+    },
+    /// Railgun txid derivation failed for a decoded V2 transaction.
+    TxidDerivation(RailgunTxidError),
+}
+
+impl fmt::Display for V2TransactionIdsError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidNullifier { transaction_index, nullifier_index } => write!(
+                formatter,
+                "nullifier {nullifier_index} in transaction {transaction_index} is not a valid field element"
+            ),
+            Self::InvalidCommitment { transaction_index, commitment_index } => write!(
+                formatter,
+                "commitment {commitment_index} in transaction {transaction_index} is not a valid field element"
+            ),
+            Self::TxidDerivation(error) => error.fmt(formatter),
+        }
+    }
+}
+
+impl std::error::Error for V2TransactionIdsError {}
+
 /// Execution floors committed by a `RelayAdapt7702.execute` call.
 ///
 /// Both values are read from the decoded calldata at full ABI width. They are
@@ -137,11 +184,36 @@ impl RelayAdapt7702Floors {
     }
 }
 
+/// Canonical identity of one inner V2 RAILGUN transaction.
+///
+/// The txid and input tree are derived from the decoded calldata transaction
+/// at full contract ABI width.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct V2TransactionId {
+    railgun_txid: RailgunTxid,
+    utxo_tree_in: UtxoTreeCoordinate,
+}
+
+impl V2TransactionId {
+    /// Returns the canonical RAILGUN transaction ID.
+    #[must_use]
+    pub const fn railgun_txid(&self) -> &RailgunTxid {
+        &self.railgun_txid
+    }
+
+    /// Returns the input UTXO tree from `boundParams.treeNumber`.
+    #[must_use]
+    pub const fn utxo_tree_in(&self) -> UtxoTreeCoordinate {
+        self.utxo_tree_in
+    }
+}
+
 /// A decoded supported transaction call projected onto SDK transaction types.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Call {
     kind: CallKind,
     transactions: Vec<VersionedTransaction>,
+    v2_transaction_ids: Option<Result<Vec<V2TransactionId>, V2TransactionIdsError>>,
     relay_adapt_7702_floors: Option<RelayAdapt7702Floors>,
 }
 
@@ -150,6 +222,34 @@ impl Call {
     #[must_use]
     pub const fn kind(&self) -> CallKind {
         self.kind
+    }
+
+    /// Returns each inner V2 transaction's Railgun txid and input UTXO tree in
+    /// calldata order.
+    ///
+    /// Returns `Ok(None)` for every V3 call. For a V2 call, returns
+    /// `Ok(Some(ids))` when every inner transaction's txid can be derived, or
+    /// `Err` when structurally valid calldata cannot produce a canonical txid
+    /// (for example a non-field nullifier or more than 13 nullifiers or
+    /// commitments). Decoding does not depend on txid derivability, so existing
+    /// projections and 7702 floors remain available when this returns `Err`.
+    ///
+    /// The bound-params hash is computed from the decoded calldata tuple in the
+    /// deployed contract ABI form, so `uint72 minGasPrice` values above the
+    /// normalized `uint48` domain model are preserved without truncation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`V2TransactionIdsError::InvalidNullifier`] when a nullifier is
+    /// not a valid field element, or [`V2TransactionIdsError::TxidDerivation`]
+    /// when the transaction cannot produce a canonical txid (including more
+    /// than 13 nullifiers or commitments).
+    pub fn v2_transaction_ids(&self) -> Result<Option<&[V2TransactionId]>, V2TransactionIdsError> {
+        match &self.v2_transaction_ids {
+            None => Ok(None),
+            Some(Ok(ids)) => Ok(Some(ids.as_slice())),
+            Some(Err(error)) => Err(error.clone()),
+        }
     }
 
     /// Returns the execution floors of a [`CallKind::RelayAdapt7702Execute`]
@@ -204,10 +304,12 @@ pub fn decode(input: &[u8]) -> Result<Call, Error> {
             .map_err(|_| Error::MalformedAbi)?;
         validate_reencoding(&call, arguments)?;
         let transactions = project_v2(&call._transactions)?;
+        let v2_transaction_ids = Some(v2_transaction_ids(&call._transactions));
 
         return Ok(Call {
             kind: CallKind::V2Transact,
             transactions,
+            v2_transaction_ids,
             relay_adapt_7702_floors: None,
         });
     }
@@ -217,8 +319,14 @@ pub fn decode(input: &[u8]) -> Result<Call, Error> {
             abi::relayCall::abi_decode_raw_validate(arguments).map_err(|_| Error::MalformedAbi)?;
         validate_reencoding(&call, arguments)?;
         let transactions = project_v2(&call._transactions)?;
+        let v2_transaction_ids = Some(v2_transaction_ids(&call._transactions));
 
-        return Ok(Call { kind: CallKind::V2Relay, transactions, relay_adapt_7702_floors: None });
+        return Ok(Call {
+            kind: CallKind::V2Relay,
+            transactions,
+            v2_transaction_ids,
+            relay_adapt_7702_floors: None,
+        });
     }
 
     if selector == abi::executeCall::SELECTOR {
@@ -227,20 +335,28 @@ pub fn decode(input: &[u8]) -> Result<Call, Error> {
         validate_reencoding(&call, arguments)?;
         let transactions = project_v3(&call._transactions)?;
 
-        return Ok(Call { kind: CallKind::V3Execute, transactions, relay_adapt_7702_floors: None });
+        return Ok(Call {
+            kind: CallKind::V3Execute,
+            transactions,
+            v2_transaction_ids: None,
+            relay_adapt_7702_floors: None,
+        });
     }
 
     if selector == abi_7702::execute_0Call::SELECTOR {
         let call = abi_7702::execute_0Call::abi_decode_raw_validate(arguments)
             .map_err(|_| Error::MalformedAbi)?;
         validate_reencoding(&call, arguments)?;
-        let transactions = project_v2_7702(&call._transactions)?;
+        let v2_transactions = abi_v2_transactions_from_7702(&call._transactions)?;
+        let transactions = project_v2(&v2_transactions)?;
+        let v2_transaction_ids = Some(v2_transaction_ids(&v2_transactions));
         let relay_adapt_7702_floors =
             Some(relay_adapt_7702_floors(&call._transactions, &call._actionData));
 
         return Ok(Call {
             kind: CallKind::RelayAdapt7702Execute,
             transactions,
+            v2_transaction_ids,
             relay_adapt_7702_floors,
         });
     }
@@ -249,13 +365,16 @@ pub fn decode(input: &[u8]) -> Result<Call, Error> {
         let call = abi_7702::execute_1Call::abi_decode_raw_validate(arguments)
             .map_err(|_| Error::MalformedAbi)?;
         validate_reencoding(&call, arguments)?;
-        let transactions = project_v2_7702(&call._transactions)?;
+        let v2_transactions = abi_v2_transactions_from_7702(&call._transactions)?;
+        let transactions = project_v2(&v2_transactions)?;
+        let v2_transaction_ids = Some(v2_transaction_ids(&v2_transactions));
         let relay_adapt_7702_floors =
             Some(relay_adapt_7702_floors(&call._transactions, &call._actionData));
 
         return Ok(Call {
             kind: CallKind::RelayAdapt7702Execute,
             transactions,
+            v2_transaction_ids,
             relay_adapt_7702_floors,
         });
     }
@@ -296,18 +415,77 @@ fn relay_adapt_7702_floors(
 
 /// Projects the 7702 `Transaction[]` field, whose tuple shape is identical to
 /// the V2 transaction struct.
-fn project_v2_7702(
+fn abi_v2_transactions_from_7702(
     transactions: &[abi_7702::TransactionV2],
-) -> Result<Vec<VersionedTransaction>, Error> {
-    let transactions = transactions
+) -> Result<Vec<abi::TransactionV2>, Error> {
+    transactions
         .iter()
         .map(|transaction| {
             abi::TransactionV2::abi_decode_params_validate(&transaction.abi_encode_params())
                 .map_err(|_| Error::MalformedAbi)
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect()
+}
 
-    project_v2(&transactions)
+fn v2_transaction_ids(
+    transactions: &[abi::TransactionV2],
+) -> Result<Vec<V2TransactionId>, V2TransactionIdsError> {
+    transactions
+        .iter()
+        .enumerate()
+        .map(|(transaction_index, transaction)| {
+            let nullifiers = transaction
+                .nullifiers
+                .iter()
+                .enumerate()
+                .map(|(nullifier_index, bytes)| {
+                    Nullifier::new(BigUint::from_bytes_be(bytes.as_slice())).map_err(|_| {
+                        V2TransactionIdsError::InvalidNullifier {
+                            transaction_index,
+                            nullifier_index,
+                        }
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let commitments = transaction
+                .commitments
+                .iter()
+                .enumerate()
+                .map(|(commitment_index, bytes)| {
+                    NoteCommitment::new(BigUint::from_bytes_be(bytes.as_slice())).map_err(|_| {
+                        V2TransactionIdsError::InvalidCommitment {
+                            transaction_index,
+                            commitment_index,
+                        }
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let bound_params_hash = v2_bound_params_hash(&transaction.boundParams);
+            let railgun_txid = derive_railgun_txid(&nullifiers, &commitments, &bound_params_hash)
+                .map_err(V2TransactionIdsError::TxidDerivation)?;
+
+            Ok(V2TransactionId {
+                railgun_txid,
+                utxo_tree_in: UtxoTreeCoordinate::in_tree(transaction.boundParams.treeNumber),
+            })
+        })
+        .collect()
+}
+
+/// Hashes the decoded calldata bound params in the deployed contract ABI form.
+///
+/// The deployed tuple uses `uint72 minGasPrice`, while the normalized V2
+/// domain model is capped at `uint48`. Encoding the decoded tuple directly
+/// keeps values above `uint48` intact; both Solidity widths pad to one 32-byte
+/// ABI word, so in-range values hash identically to the normalized model.
+fn v2_bound_params_hash(bound_params: &abi::BoundParamsV2) -> BoundParamsHash {
+    let digest = Keccak256::digest(bound_params.abi_encode());
+    let reduced = BigUint::from_bytes_be(&digest) % bn254_scalar_field_modulus();
+    let bytes = reduced.to_bytes_be();
+    let mut padded = [0_u8; 32];
+    let start = 32 - bytes.len();
+    padded[start..].copy_from_slice(&bytes);
+    BoundParamsHash::new(padded)
 }
 
 fn project_v2(transactions: &[abi::TransactionV2]) -> Result<Vec<VersionedTransaction>, Error> {
@@ -626,17 +804,18 @@ mod tests {
     use num_bigint::BigUint;
     use railgunners_types::{
         BlindedViewingPublicKey, MasterPublicKey, NoteCommitment, NoteParty, NotePerspective,
-        TxidVersion, VersionedCommitmentCiphertext, VersionedTransaction, ViewingPrivateKey,
-        ViewingPublicKey,
+        RailgunTxid, TxidVersion, UtxoTreeCoordinate, VersionedCommitmentCiphertext,
+        VersionedTransaction, ViewingPrivateKey, ViewingPublicKey,
     };
 
-    use alloy_primitives::U256;
+    use alloy_primitives::{FixedBytes, U256};
 
-    use super::{CallKind, Error, SELECTOR_LENGTH, abi, abi_7702, decode};
+    use super::{CallKind, Error, SELECTOR_LENGTH, V2TransactionIdsError, abi, abi_7702, decode};
     use crate::{
-        NoteReconstructionError, TransactionCommitmentError, V2CiphertextError, V3CiphertextError,
-        decrypt_v2_ciphertext, decrypt_v3_ciphertext, derive_shared_symmetric_key,
-        extract_commitment_summary, reconstruct_v2_note, reconstruct_v3_note,
+        NoteReconstructionError, RailgunTxidError, TransactionCommitmentError, V2CiphertextError,
+        V3CiphertextError, decrypt_v2_ciphertext, decrypt_v3_ciphertext,
+        derive_shared_symmetric_key, extract_commitment_summary, reconstruct_v2_note,
+        reconstruct_v3_note,
     };
 
     #[derive(serde::Deserialize)]
@@ -699,9 +878,37 @@ mod tests {
         commitment: String,
     }
 
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct RailgunTxidsFixture {
+        relays: Vec<TxidCase>,
+        fixtures: Vec<TxidCase>,
+        uint72_min_gas_price_case: TxidCase,
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct TxidCase {
+        name: String,
+        calldata: String,
+        transactions: Vec<ExpectedV2TransactionId>,
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ExpectedV2TransactionId {
+        railgun_txid: String,
+        utxo_tree_in: u16,
+    }
+
     fn fixtures() -> FixtureFile {
         serde_json::from_str(include_str!("../testdata/transaction_call/fixtures.json"))
             .unwrap_or_else(|error| panic!("transaction_call fixtures should parse: {error}"))
+    }
+
+    fn railgun_txid_fixtures() -> RailgunTxidsFixture {
+        serde_json::from_str(include_str!("../testdata/transaction_call/railgun-txids.json"))
+            .unwrap_or_else(|error| panic!("railgun txid fixtures should parse: {error}"))
     }
 
     fn hex_bytes(value: &str) -> Vec<u8> {
@@ -739,6 +946,31 @@ mod tests {
     fn commitment(value: &str) -> NoteCommitment {
         NoteCommitment::new(BigUint::from_bytes_be(&hex32(value)))
             .unwrap_or_else(|error| panic!("commitment should validate: {error}"))
+    }
+
+    fn railgun_txid(value: &str) -> RailgunTxid {
+        RailgunTxid::new(BigUint::from_bytes_be(&hex32(value)))
+            .unwrap_or_else(|error| panic!("railgun txid should validate: {error}"))
+    }
+
+    fn assert_v2_txids_match_engine(case: &TxidCase) {
+        let call = decode(&hex_bytes(&case.calldata))
+            .unwrap_or_else(|error| panic!("{} should decode: {error}", case.name));
+        let ids = call
+            .v2_transaction_ids()
+            .unwrap_or_else(|error| panic!("{} txid derivation should succeed: {error}", case.name))
+            .unwrap_or_else(|| panic!("{} should expose v2 transaction ids", case.name));
+        assert_eq!(ids.len(), case.transactions.len(), "{}", case.name);
+
+        for (id, expected) in ids.iter().zip(&case.transactions) {
+            assert_eq!(id.railgun_txid(), &railgun_txid(&expected.railgun_txid), "{}", case.name);
+            assert_eq!(
+                id.utxo_tree_in(),
+                UtxoTreeCoordinate::in_tree(expected.utxo_tree_in),
+                "{}",
+                case.name
+            );
+        }
     }
 
     fn receiver_party(note: &NoteFixture) -> NoteParty {
@@ -884,6 +1116,170 @@ mod tests {
                 .unwrap_or_else(|error| panic!("fixture should decode: {error}"));
             assert!(call.relay_adapt_7702_floors().is_none());
         }
+    }
+
+    #[test]
+    fn real_sepolia_relay_txids_match_engine_vectors() {
+        let fixtures = railgun_txid_fixtures();
+        assert_eq!(fixtures.relays.len(), 2);
+
+        for case in &fixtures.relays {
+            assert_v2_txids_match_engine(case);
+        }
+    }
+
+    #[test]
+    fn v2_call_shapes_expose_engine_txids_and_input_trees() {
+        let fixtures = railgun_txid_fixtures();
+        let names = fixtures.fixtures.iter().map(|case| case.name.as_str()).collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            [
+                "v2RelayAccepted",
+                "v2TwoTransactions",
+                "relayAdapt7702Current",
+                "relayAdapt7702Legacy",
+                "v2TwoTransactionsDifferentTrees",
+            ]
+        );
+
+        for case in &fixtures.fixtures {
+            assert_v2_txids_match_engine(case);
+        }
+
+        let multi = fixtures
+            .fixtures
+            .iter()
+            .find(|case| case.name == "v2TwoTransactionsDifferentTrees")
+            .unwrap_or_else(|| panic!("different-tree multi-transaction fixture should exist"));
+        assert_eq!(multi.transactions.len(), 2);
+        assert_ne!(multi.transactions[0].utxo_tree_in, multi.transactions[1].utxo_tree_in);
+    }
+
+    #[test]
+    fn v2_txid_keeps_uint72_min_gas_price_width() {
+        let fixtures = railgun_txid_fixtures();
+        let case = &fixtures.uint72_min_gas_price_case;
+        assert_eq!(case.name, "v2AcceptedMinGasPriceAboveUint48");
+
+        let calldata = hex_bytes(&case.calldata);
+        let raw = abi::transactCall::abi_decode_raw_validate(&calldata[SELECTOR_LENGTH..])
+            .unwrap_or_else(|error| panic!("uint72 fixture should decode: {error}"));
+        let min_gas_price = raw._transactions[0].boundParams.minGasPrice.to::<u128>();
+        assert!(min_gas_price > (1_u128 << 48) - 1);
+        assert_eq!(min_gas_price, (1_u128 << 72) - 1);
+
+        assert_v2_txids_match_engine(case);
+    }
+
+    #[test]
+    fn v3_execute_exposes_no_v2_transaction_ids() {
+        let fixtures = fixtures();
+        let call = decode(&hex_bytes(&fixtures.v3_accepted.calldata))
+            .unwrap_or_else(|error| panic!("v3 execute fixture should decode: {error}"));
+        assert_eq!(call.kind(), CallKind::V3Execute);
+        assert!(matches!(call.v2_transaction_ids(), Ok(None)));
+
+        let empty = decode(&hex_bytes(&fixtures.v2_empty.calldata))
+            .unwrap_or_else(|error| panic!("empty batch fixture should decode: {error}"));
+        assert!(matches!(empty.v2_transaction_ids(), Ok(Some(ids)) if ids.is_empty()));
+    }
+
+    #[test]
+    fn non_field_nullifier_still_decodes_and_txid_reports_error() {
+        let fixtures = fixtures();
+        let baseline = decode(&hex_bytes(&fixtures.v2_accepted.calldata))
+            .unwrap_or_else(|error| panic!("baseline fixture should decode: {error}"));
+        let mut raw = abi::transactCall::abi_decode_raw_validate(
+            &hex_bytes(&fixtures.v2_accepted.calldata)[SELECTOR_LENGTH..],
+        )
+        .unwrap_or_else(|error| panic!("baseline fixture should decode: {error}"));
+        raw._transactions[0].nullifiers = vec![FixedBytes::<32>::from([0xff_u8; 32])];
+
+        let decoded = decode(&raw.abi_encode())
+            .unwrap_or_else(|error| panic!("non-field nullifier fixture should decode: {error}"));
+        assert_eq!(decoded.kind(), CallKind::V2Transact);
+        assert_eq!(decoded.transactions(), baseline.transactions());
+        assert_eq!(
+            decoded.v2_transaction_ids(),
+            Err(V2TransactionIdsError::InvalidNullifier {
+                transaction_index: 0,
+                nullifier_index: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn non_field_nullifier_keeps_7702_floors_available() {
+        let fixtures = fixtures();
+        let calldata = hex_bytes(&fixtures.relay_adapt7702_current.calldata);
+        let baseline = decode(&calldata)
+            .unwrap_or_else(|error| panic!("baseline 7702 fixture should decode: {error}"));
+        let mut raw =
+            abi_7702::execute_0Call::abi_decode_raw_validate(&calldata[SELECTOR_LENGTH..])
+                .unwrap_or_else(|error| panic!("baseline 7702 fixture should decode: {error}"));
+        raw._transactions[0].nullifiers = vec![FixedBytes::<32>::from([0xff_u8; 32])];
+
+        let decoded = decode(&raw.abi_encode())
+            .unwrap_or_else(|error| panic!("non-field nullifier 7702 should decode: {error}"));
+        assert_eq!(decoded.kind(), CallKind::RelayAdapt7702Execute);
+        assert_eq!(decoded.transactions(), baseline.transactions());
+        assert_eq!(decoded.relay_adapt_7702_floors(), baseline.relay_adapt_7702_floors());
+        assert_eq!(
+            decoded.v2_transaction_ids(),
+            Err(V2TransactionIdsError::InvalidNullifier {
+                transaction_index: 0,
+                nullifier_index: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn over_thirteen_commitments_still_decode_and_txid_reports_error() {
+        let fixtures = fixtures();
+        let mut raw = abi::transactCall::abi_decode_raw_validate(
+            &hex_bytes(&fixtures.v2_accepted.calldata)[SELECTOR_LENGTH..],
+        )
+        .unwrap_or_else(|error| panic!("baseline fixture should decode: {error}"));
+        let valid_commitment = FixedBytes::<32>::from(hex32(
+            fixtures
+                .v2_accepted
+                .commitment
+                .as_deref()
+                .unwrap_or_else(|| panic!("v2 accepted fixture should carry a commitment")),
+        ));
+        raw._transactions[0].commitments = vec![valid_commitment; 14];
+
+        let decoded = decode(&raw.abi_encode())
+            .unwrap_or_else(|error| panic!("over-thirteen commitments should decode: {error}"));
+        let VersionedTransaction::V2(transaction) = &decoded.transactions()[0] else {
+            panic!("over-thirteen commitment fixture should project a v2 transaction");
+        };
+        assert_eq!(transaction.commitments().len(), 14);
+        assert_eq!(
+            decoded.v2_transaction_ids(),
+            Err(V2TransactionIdsError::TxidDerivation(RailgunTxidError::TooManyCommitments))
+        );
+    }
+
+    #[test]
+    fn over_thirteen_nullifiers_still_decode_and_txid_reports_error() {
+        let fixtures = fixtures();
+        let baseline = decode(&hex_bytes(&fixtures.v2_accepted.calldata))
+            .unwrap_or_else(|error| panic!("baseline fixture should decode: {error}"));
+        let mut raw = abi::transactCall::abi_decode_raw_validate(
+            &hex_bytes(&fixtures.v2_accepted.calldata)[SELECTOR_LENGTH..],
+        )
+        .unwrap_or_else(|error| panic!("baseline fixture should decode: {error}"));
+        raw._transactions[0].nullifiers = vec![FixedBytes::<32>::from([1_u8; 32]); 14];
+
+        let decoded = decode(&raw.abi_encode())
+            .unwrap_or_else(|error| panic!("over-thirteen nullifiers should decode: {error}"));
+        assert_eq!(decoded.transactions(), baseline.transactions());
+        assert_eq!(
+            decoded.v2_transaction_ids(),
+            Err(V2TransactionIdsError::TxidDerivation(RailgunTxidError::TooManyNullifiers))
+        );
     }
 
     #[test]
