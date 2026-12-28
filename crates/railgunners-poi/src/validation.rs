@@ -1,11 +1,42 @@
 //! Pure POI response validation helpers.
 
-use railgunners_types::MerkleRoot;
+use railgunners_core::{
+    RailgunTxidError, derive_railgun_txid_leaf_hash,
+    global_tree_position_pre_transaction_poi_proof, transaction_call::V2TransactionId,
+};
+use railgunners_types::{MerkleNodeHash, MerkleRoot, RailgunTxid, UtxoTreeCoordinate};
 
 use crate::{
     PoiChainParams, PoiError, PoiListKey, PoiTxidStatus, PoiValidatePoiMerklerootsParams,
-    PoiValidateTxidMerklerootParams, PoiValidatedTxidStatus,
+    PoiValidateTxidMerklerootParams, PoiValidatedTxidStatus, TxidLeafHash,
 };
+
+/// Derives the canonical pre-transaction POI txid leaf hash for one V2 transaction.
+///
+/// The leaf commits to `[railgunTxid, utxoTreeIn, globalTreePosition]` using the
+/// protocol's hardcoded pre-transaction POI proof position. Callers use the
+/// result as the `txidLeafHash` lookup key in
+/// [`PreTransactionPoisPerTxidLeafPerList`](crate::PreTransactionPoisPerTxidLeafPerList).
+///
+/// # Errors
+///
+/// Returns an error if Poseidon hashing fails unexpectedly.
+pub fn derive_pre_transaction_poi_leaf_hash(
+    transaction: &V2TransactionId,
+) -> Result<TxidLeafHash, RailgunTxidError> {
+    leaf_hash_fields(transaction.railgun_txid(), transaction.utxo_tree_in()).map(TxidLeafHash::new)
+}
+
+pub(crate) fn leaf_hash_fields(
+    railgun_txid: &RailgunTxid,
+    utxo_tree_in: UtxoTreeCoordinate,
+) -> Result<MerkleNodeHash, RailgunTxidError> {
+    derive_railgun_txid_leaf_hash(
+        railgun_txid,
+        utxo_tree_in,
+        global_tree_position_pre_transaction_poi_proof(),
+    )
+}
 
 fn check_optional_root_pair(
     index: Option<u64>,

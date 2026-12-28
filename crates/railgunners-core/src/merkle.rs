@@ -1,9 +1,20 @@
 //! Canonical Merkle proof creation and local verification.
+use num_bigint::BigUint;
 use railgunners_types::{
     MerkleNodeHash, MerkleProof, MerkleProofElement, MerkleProofIndices, MerkleRoot, TREE_DEPTH,
 };
 
 use crate::crypto::poseidon;
+
+/// Returns the canonical RAILGUN Merkle zero field value.
+///
+/// The value is `keccak256("Railgun") mod BN254 scalar field modulus` and is
+/// the sentinel used to pad fixed-width RAILGUN Poseidon inputs, including
+/// pre-transaction POI proof public signals.
+#[must_use]
+pub fn railgun_merkle_zero() -> BigUint {
+    poseidon::railgun_merkle_zero_value().clone()
+}
 
 /// Error returned when local Merkle proof verification inputs are malformed.
 #[derive(Clone, Debug, Eq, PartialEq)]

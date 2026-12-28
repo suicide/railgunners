@@ -58,6 +58,8 @@
           filter = path: type:
             (craneLib.filterCargoSources path type)
             || (pkgs.lib.hasInfix "/crates/railgunners-artifacts/data/" path)
+            || (pkgs.lib.hasInfix "/crates/railgunners-poi/data/" path)
+            || (pkgs.lib.hasInfix "/crates/railgunners-poi/testdata/" path)
             || (pkgs.lib.hasInfix "/crates/railgunners-core/testdata/poseidon/" path)
             || (pkgs.lib.hasInfix "/crates/railgunners-core/testdata/transaction_call/" path)
             || (pkgs.lib.hasInfix "/crates/railgunners-core/src/crypto/poseidon/" path);
@@ -122,7 +124,12 @@
               cargoClippyExtraArgs = "--workspace --all-targets --all-features -- -D warnings";
             }
           );
-          tests = craneLib.cargoTest (workspaceCheckArgs // { cargoTestExtraArgs = "--workspace"; });
+          tests = craneLib.cargoTest (
+            workspaceCheckArgs
+            // {
+              cargoTestExtraArgs = "--workspace --features railgunners-poi/proof-verifier";
+            }
+          );
           fmt = craneLib.cargoFmt {
             inherit src;
             pname = "railgunners";

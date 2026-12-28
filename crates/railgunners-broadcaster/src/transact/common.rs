@@ -1107,6 +1107,69 @@ mod tests {
     }
 
     #[test]
+    fn round_trips_unshield_only_poi_with_empty_blinded_commitments() {
+        let list_key =
+            PoiListKey::parse("efc6ddb59c098a13fb2b618fdae94c1c3a807abc8fb1837c93620c9143ee9e88")
+                .unwrap_or_else(|error| panic!("test list key should parse: {error}"));
+        let leaf_hash = TxidLeafHash::new(MerkleNodeHash::new([3_u8; 32]));
+        let leaf_hex = hex::encode(leaf_hash.hash().as_bytes());
+
+        let mut value: serde_json::Value = serde_json::from_str(
+            &serialize(&sample_payload())
+                .unwrap_or_else(|error| panic!("payload should serialize: {error}")),
+        )
+        .unwrap_or_else(|error| panic!("payload should parse: {error}"));
+        value["preTransactionPOIsPerTxidLeafPerList"][list_key.to_string()][leaf_hex.as_str()]["blindedCommitmentsOut"] =
+            serde_json::json!([]);
+
+        let reparsed = parse(&value.to_string())
+            .unwrap_or_else(|error| panic!("empty blinded commitments should parse: {error}"));
+        let proof = reparsed
+            .pre_transaction_pois_per_txid_leaf_per_list()
+            .get(&list_key, &leaf_hash)
+            .unwrap_or_else(|| panic!("reparsed bundle should retain the empty-output proof"));
+        assert!(proof.blinded_commitments_out().is_empty());
+
+        let reserialized = serde_json::from_str::<serde_json::Value>(
+            &serialize(&reparsed)
+                .unwrap_or_else(|error| panic!("reparsed payload should serialize: {error}")),
+        )
+        .unwrap_or_else(|error| panic!("reserialized payload should parse: {error}"));
+        assert_eq!(
+            reserialized["preTransactionPOIsPerTxidLeafPerList"][list_key.to_string()]
+                [leaf_hex.as_str()]["blindedCommitmentsOut"],
+            serde_json::json!([])
+        );
+    }
+
+    #[test]
+    fn rejects_proof_points_with_extra_coordinates() {
+        let list_key =
+            PoiListKey::parse("efc6ddb59c098a13fb2b618fdae94c1c3a807abc8fb1837c93620c9143ee9e88")
+                .unwrap_or_else(|error| panic!("test list key should parse: {error}"));
+        let leaf_hex = hex::encode(MerkleNodeHash::new([3_u8; 32]).as_bytes());
+
+        for (field, value) in [
+            ("pi_a", serde_json::json!(["1", "2", "1"])),
+            ("pi_c", serde_json::json!(["1", "2", "1"])),
+            ("pi_b", serde_json::json!([["1", "2"], ["3", "4"], ["1", "0"]])),
+        ] {
+            let mut payload: serde_json::Value = serde_json::from_str(
+                &serialize(&sample_payload())
+                    .unwrap_or_else(|error| panic!("payload should serialize: {error}")),
+            )
+            .unwrap_or_else(|error| panic!("payload should parse: {error}"));
+            payload["preTransactionPOIsPerTxidLeafPerList"][list_key.to_string()]
+                [leaf_hex.as_str()]["snarkProof"][field] = value;
+
+            let Err(error) = parse(&payload.to_string()) else {
+                panic!("extra {field} coordinate should be rejected");
+            };
+            assert_eq!(error, BroadcasterError::InvalidTransactPayloadJson);
+        }
+    }
+
+    #[test]
     fn parses_canonical_field_names() {
         let payload = sample_payload();
         let serialized =

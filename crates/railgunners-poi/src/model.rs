@@ -360,9 +360,12 @@ pub struct PreTransactionPoi {
 impl PreTransactionPoi {
     /// Creates a pre-transaction POI payload.
     ///
+    /// `blinded_commitments_out` may be empty: an unshield-only transaction has
+    /// no private outputs and produces no blinded commitments out.
+    ///
     /// # Errors
     ///
-    /// Returns an error when required lists or blinded commitments are empty.
+    /// Returns an error when the POI merkleroot list is empty.
     pub fn new(
         snark_proof: Groth16Proof,
         txid_merkleroot: MerkleRoot,
@@ -373,11 +376,6 @@ impl PreTransactionPoi {
         if poi_merkleroots.is_empty() {
             return Err(PoiError::InvalidPoiPayload(
                 "POI proof payload must include at least one POI merkleroot",
-            ));
-        }
-        if blinded_commitments_out.is_empty() {
-            return Err(PoiError::InvalidPoiPayload(
-                "POI proof payload must include at least one blinded commitment",
             ));
         }
 
@@ -696,9 +694,14 @@ pub struct TransactProofData {
 impl TransactProofData {
     /// Creates a transact proof-data payload.
     ///
+    /// `blinded_commitments_out` may be empty: an unshield-only transaction has
+    /// no private outputs and produces no blinded commitments out. The upstream
+    /// POI proof validation and `ppoi-node` transact-proof schema accept the
+    /// same empty list for unshield-only transactions.
+    ///
     /// # Errors
     ///
-    /// Returns an error when required lists or blinded commitments are empty.
+    /// Returns an error when the POI merkleroot list is empty.
     pub fn new(
         snark_proof: Groth16Proof,
         poi_merkleroots: Vec<MerkleRoot>,
@@ -710,11 +713,6 @@ impl TransactProofData {
         if poi_merkleroots.is_empty() {
             return Err(PoiError::InvalidPoiPayload(
                 "transact proof data must include at least one POI merkleroot",
-            ));
-        }
-        if blinded_commitments_out.is_empty() {
-            return Err(PoiError::InvalidPoiPayload(
-                "transact proof data must include at least one blinded commitment",
             ));
         }
 
@@ -1106,6 +1104,29 @@ mod tests {
                 "POI proof payload must include at least one POI merkleroot"
             )
         );
+    }
+
+    #[test]
+    fn accepts_unshield_only_proof_payloads_without_blinded_commitments() {
+        let pre_transaction_poi =
+            PreTransactionPoi::new(proof(), root(1), vec![root(2)], Vec::new(), txid(7))
+                .unwrap_or_else(|error| {
+                    panic!("unshield-only pre-transaction POI should construct: {error}")
+                });
+        assert!(pre_transaction_poi.blinded_commitments_out().is_empty());
+
+        let transact_proof_data = TransactProofData::new(
+            proof(),
+            vec![root(2)],
+            root(1),
+            TxidMerklerootIndex::new(0),
+            Vec::new(),
+            txid(7),
+        )
+        .unwrap_or_else(|error| {
+            panic!("unshield-only transact proof data should construct: {error}")
+        });
+        assert!(transact_proof_data.blinded_commitments_out().is_empty());
     }
 
     #[test]

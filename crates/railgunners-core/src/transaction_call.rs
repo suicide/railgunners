@@ -192,6 +192,8 @@ impl RelayAdapt7702Floors {
 pub struct V2TransactionId {
     railgun_txid: RailgunTxid,
     utxo_tree_in: UtxoTreeCoordinate,
+    nullifier_count: usize,
+    commitment_count: usize,
 }
 
 impl V2TransactionId {
@@ -205,6 +207,19 @@ impl V2TransactionId {
     #[must_use]
     pub const fn utxo_tree_in(&self) -> UtxoTreeCoordinate {
         self.utxo_tree_in
+    }
+
+    /// Returns the number of nullifiers in the decoded transaction.
+    #[must_use]
+    pub const fn nullifier_count(&self) -> usize {
+        self.nullifier_count
+    }
+
+    /// Returns the number of commitments in the decoded transaction, including
+    /// an unshield output when the transaction has one.
+    #[must_use]
+    pub const fn commitment_count(&self) -> usize {
+        self.commitment_count
     }
 }
 
@@ -467,6 +482,8 @@ fn v2_transaction_ids(
             Ok(V2TransactionId {
                 railgun_txid,
                 utxo_tree_in: UtxoTreeCoordinate::in_tree(transaction.boundParams.treeNumber),
+                nullifier_count: transaction.nullifiers.len(),
+                commitment_count: transaction.commitments.len(),
             })
         })
         .collect()
@@ -1335,6 +1352,34 @@ mod tests {
         assert_eq!(transaction.txid_version(), TxidVersion::V3PoseidonMerkle);
         assert_eq!(transaction.commitments(), &[commitment(&fixtures.v3_accepted.commitment)]);
         assert_eq!(transaction.bound_params().local().commitment_ciphertext().len(), 1);
+    }
+
+    #[test]
+    fn v2_transaction_id_reports_full_calldata_counts() {
+        let fixtures = fixtures();
+        let mut raw = abi::transactCall::abi_decode_raw_validate(
+            &hex_bytes(&fixtures.v2_accepted.calldata)[SELECTOR_LENGTH..],
+        )
+        .unwrap_or_else(|error| panic!("baseline fixture should decode: {error}"));
+        let valid_commitment = FixedBytes::<32>::from(hex32(
+            fixtures
+                .v2_accepted
+                .commitment
+                .as_deref()
+                .unwrap_or_else(|| panic!("v2 accepted fixture should carry a commitment")),
+        ));
+        raw._transactions[0].nullifiers = vec![FixedBytes::<32>::from([1_u8; 32]); 2];
+        raw._transactions[0].commitments = vec![valid_commitment; 4];
+
+        let decoded = decode(&raw.abi_encode())
+            .unwrap_or_else(|error| panic!("counted fixture should decode: {error}"));
+        let ids = decoded
+            .v2_transaction_ids()
+            .unwrap_or_else(|error| panic!("counted fixture txids should derive: {error}"))
+            .unwrap_or_else(|| panic!("v2 call should expose transaction ids"));
+        assert_eq!(ids.len(), 1);
+        assert_eq!(ids[0].nullifier_count(), 2);
+        assert_eq!(ids[0].commitment_count(), 4);
     }
 
     #[test]

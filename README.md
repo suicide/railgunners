@@ -37,6 +37,12 @@ Transaction-call decoding is available from `railgunners_core::transaction_call`
 - It is deliberately not a lossless call serializer: relay actions, V3 shield requests, global bound params, and proofs are not exposed, and no proof, destination-authorization, fee, or decryption policy is applied.
 - Empty commitment lists, empty ciphertext lists, and mismatched counts are preserved so consumers can classify missing payment material themselves.
 
+Pre-transaction POI proof verification is available from `railgunners_poi`:
+
+- `derive_pre_transaction_poi_leaf_hash` derives the txid leaf lookup key for a decoded `V2TransactionId`.
+- The default-off `proof-verifier` feature exposes `PreTransactionPoiVerifier`, which prepares the embedded `3x3` and `13x13` POI verification keys once and verifies dummy txid-root binding to decoded V2 calldata plus Groth16 validity over the supplied public signals. It does not validate POI merkleroot provenance/currency or POI list policy; callers must check those separately.
+- The new Groth16 verifier dependencies (`ark-groth16` and its direct ark companion crates) are enabled only by `proof-verifier`; the core crate already depends on `ark-bn254` and `ark-ff` in the default build.
+
 ## Workspace
 
 The current workspace includes:

@@ -5,6 +5,8 @@ mod error;
 #[cfg(feature = "http")]
 mod http;
 mod model;
+#[cfg(feature = "proof-verifier")]
+mod proof;
 mod rpc;
 mod validation;
 
@@ -21,6 +23,8 @@ pub use model::{
     TransactProofData, TxidLeafHash, TxidMerklerootIndex, default_required_poi_list,
     default_required_poi_list_key, is_required_poi_list_key, required_poi_lists,
 };
+#[cfg(feature = "proof-verifier")]
+pub use proof::{PreTransactionPoiVerificationError, PreTransactionPoiVerifier};
 pub use rpc::{
     PoiChainParams, PoiEventsParams, PoiHealthResponse, PoiJsonRpcMethod, PoiJsonRpcRequest,
     PoiMerkleProof, PoiMerkleProofsParams, PoiMerkletreeLeavesParams, PoiNodeStatusForNetwork,
@@ -37,6 +41,6 @@ pub use rpc::{
     serialize_poi_json_rpc_request,
 };
 pub use validation::{
-    check_txid_status, check_validated_txid_status, validate_poi_merkleroots_result,
-    validate_txid_merkleroot_result,
+    check_txid_status, check_validated_txid_status, derive_pre_transaction_poi_leaf_hash,
+    validate_poi_merkleroots_result, validate_txid_merkleroot_result,
 };
