@@ -4,7 +4,9 @@ use std::{collections::HashMap, str::FromStr};
 
 use num_bigint::BigUint;
 use railgunners_core::parse_canonical_field_bytes;
-use railgunners_types::{Groth16Proof, MerkleNodeHash, MerkleRoot, RailgunTxid};
+use railgunners_types::{
+    Groth16Proof, MerkleNodeHash, MerkleRoot, NoteCommitment, NotePublicKey, RailgunTxid,
+};
 
 use crate::PoiError;
 
@@ -144,6 +146,70 @@ impl FromStr for BlindedCommitment {
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         Self::parse(value)
+    }
+}
+
+/// Canonical blinded-commitment type used in POI status queries.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BlindedCommitmentType {
+    /// Shield commitment.
+    Shield,
+    /// Transact commitment.
+    Transact,
+    /// Unshield commitment.
+    Unshield,
+}
+
+impl BlindedCommitmentType {
+    pub(crate) const fn as_wire(self) -> &'static str {
+        match self {
+            Self::Shield => "Shield",
+            Self::Transact => "Transact",
+            Self::Unshield => "Unshield",
+        }
+    }
+}
+
+impl FromStr for BlindedCommitmentType {
+    type Err = PoiError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "Shield" => Ok(Self::Shield),
+            "Transact" => Ok(Self::Transact),
+            "Unshield" => Ok(Self::Unshield),
+            _ => Err(PoiError::UnknownBlindedCommitmentType(value.to_owned())),
+        }
+    }
+}
+
+/// One blinded commitment and its type for a POI status query.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BlindedCommitmentData {
+    blinded_commitment: BlindedCommitment,
+    commitment_type: BlindedCommitmentType,
+}
+
+impl BlindedCommitmentData {
+    /// Creates typed blinded-commitment query data.
+    #[must_use]
+    pub const fn new(
+        blinded_commitment: BlindedCommitment,
+        commitment_type: BlindedCommitmentType,
+    ) -> Self {
+        Self { blinded_commitment, commitment_type }
+    }
+
+    /// Returns the blinded commitment.
+    #[must_use]
+    pub const fn blinded_commitment(&self) -> &BlindedCommitment {
+        &self.blinded_commitment
+    }
+
+    /// Returns the blinded commitment type.
+    #[must_use]
+    pub const fn commitment_type(&self) -> BlindedCommitmentType {
+        self.commitment_type
     }
 }
 
@@ -529,6 +595,93 @@ impl PreTransactionPoisPerTxidLeafPerList {
     }
 }
 
+/// Typed single-commitment POI proof submission payload.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SingleCommitmentProofsData {
+    commitment: NoteCommitment,
+    npk: NotePublicKey,
+    utxo_tree_in: u64,
+    utxo_tree_out: u64,
+    utxo_position_out: u64,
+    railgun_txid: RailgunTxid,
+    pois: PreTransactionPoisPerTxidLeafPerList,
+}
+
+impl SingleCommitmentProofsData {
+    /// Creates a single-commitment POI proof payload.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the proof bundle contains no POI proof.
+    pub fn new(
+        commitment: NoteCommitment,
+        npk: NotePublicKey,
+        utxo_tree_in: u64,
+        utxo_tree_out: u64,
+        utxo_position_out: u64,
+        railgun_txid: RailgunTxid,
+        pois: PreTransactionPoisPerTxidLeafPerList,
+    ) -> Result<Self, PoiError> {
+        if pois.as_map().values().all(HashMap::is_empty) {
+            return Err(PoiError::InvalidPoiPayload(
+                "single commitment proof data must include at least one POI proof",
+            ));
+        }
+
+        Ok(Self {
+            commitment,
+            npk,
+            utxo_tree_in,
+            utxo_tree_out,
+            utxo_position_out,
+            railgun_txid,
+            pois,
+        })
+    }
+
+    /// Returns the output commitment.
+    #[must_use]
+    pub const fn commitment(&self) -> &NoteCommitment {
+        &self.commitment
+    }
+
+    /// Returns the note public key.
+    #[must_use]
+    pub const fn npk(&self) -> &NotePublicKey {
+        &self.npk
+    }
+
+    /// Returns the input UTXO tree number.
+    #[must_use]
+    pub const fn utxo_tree_in(&self) -> u64 {
+        self.utxo_tree_in
+    }
+
+    /// Returns the output UTXO tree number.
+    #[must_use]
+    pub const fn utxo_tree_out(&self) -> u64 {
+        self.utxo_tree_out
+    }
+
+    /// Returns the output UTXO leaf position.
+    #[must_use]
+    pub const fn utxo_position_out(&self) -> u64 {
+        self.utxo_position_out
+    }
+
+    /// Returns the Railgun txid.
+    #[must_use]
+    pub const fn railgun_txid(&self) -> &RailgunTxid {
+        &self.railgun_txid
+    }
+
+    /// Returns the nested POI proofs per list and txid leaf hash.
+    #[must_use]
+    pub const fn pois(&self) -> &PreTransactionPoisPerTxidLeafPerList {
+        &self.pois
+    }
+}
+
 /// Typed POI proof payload submitted for one transact proof.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TransactProofData {
@@ -815,13 +968,16 @@ mod tests {
     use std::fmt::Write;
 
     use num_bigint::BigUint;
-    use railgunners_types::{BN254_SCALAR_FIELD_MODULUS_BYTES, Groth16Proof};
+    use railgunners_types::{
+        BN254_SCALAR_FIELD_MODULUS_BYTES, Groth16Proof, NoteCommitment, NotePublicKey,
+    };
 
     use super::{
-        BlindedCommitment, DEFAULT_REQUIRED_POI_LIST_KEY, DEFAULT_REQUIRED_POI_LIST_NAME,
-        MissingPreTransactionPoiBundle, MissingPreTransactionPoiEntry, PoiError, PoiEventLengths,
-        PoiEventType, PoiList, PoiListType, PoiStatus, PreTransactionPoi,
-        PreTransactionPoisPerTxidLeafPerList, TransactProofData, TxidLeafHash, TxidMerklerootIndex,
+        BlindedCommitment, BlindedCommitmentType, DEFAULT_REQUIRED_POI_LIST_KEY,
+        DEFAULT_REQUIRED_POI_LIST_NAME, MissingPreTransactionPoiBundle,
+        MissingPreTransactionPoiEntry, PoiError, PoiEventLengths, PoiEventType, PoiList,
+        PoiListType, PoiStatus, PreTransactionPoi, PreTransactionPoisPerTxidLeafPerList,
+        SingleCommitmentProofsData, TransactProofData, TxidLeafHash, TxidMerklerootIndex,
         default_required_poi_list, default_required_poi_list_key, is_required_poi_list_key,
         required_poi_lists,
     };
@@ -1139,5 +1295,47 @@ mod tests {
         assert_eq!(status.poi_event_lengths().legacy_transact(), 4);
         assert_eq!(status.list_provider_poi_event_queue_length(), Some(5));
         assert_eq!(status.latest_historical_merkleroot(), &root(9));
+    }
+
+    #[test]
+    fn blinded_commitment_type_accepts_only_canonical_values() {
+        assert_eq!("Shield".parse::<BlindedCommitmentType>(), Ok(BlindedCommitmentType::Shield));
+        assert_eq!(
+            "Transact".parse::<BlindedCommitmentType>(),
+            Ok(BlindedCommitmentType::Transact)
+        );
+        assert_eq!(
+            "Unshield".parse::<BlindedCommitmentType>(),
+            Ok(BlindedCommitmentType::Unshield)
+        );
+        assert_eq!(
+            "Legacy".parse::<BlindedCommitmentType>(),
+            Err(PoiError::UnknownBlindedCommitmentType("Legacy".to_owned()))
+        );
+    }
+
+    #[test]
+    fn rejects_single_commitment_proof_data_without_pois() {
+        let error = SingleCommitmentProofsData::new(
+            NoteCommitment::new(BigUint::from(1_u8))
+                .unwrap_or_else(|error| panic!("test commitment should validate: {error}")),
+            NotePublicKey::new(BigUint::from(2_u8))
+                .unwrap_or_else(|error| panic!("test npk should validate: {error}")),
+            0,
+            0,
+            0,
+            txid(3),
+            PreTransactionPoisPerTxidLeafPerList::default(),
+        );
+        let Err(error) = error else {
+            panic!("empty pois should fail");
+        };
+
+        assert_eq!(
+            error,
+            PoiError::InvalidPoiPayload(
+                "single commitment proof data must include at least one POI proof"
+            )
+        );
     }
 }

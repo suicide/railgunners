@@ -1,6 +1,9 @@
 //! Typed POI JSON-RPC payload models and helpers.
 
-use std::{collections::HashMap, str::FromStr};
+use std::{
+    collections::{BTreeMap, HashMap},
+    str::FromStr,
+};
 
 use num_bigint::BigUint;
 use railgunners_types::{
@@ -9,8 +12,9 @@ use railgunners_types::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    BlindedCommitment, PoiError, PoiEventLengths, PoiListKey, PoiListStatus, TransactProofData,
-    TxidMerklerootIndex,
+    BlindedCommitment, BlindedCommitmentData, PoiError, PoiEventLengths, PoiListKey, PoiListStatus,
+    PoiStatus, PreTransactionPoi, PreTransactionPoisPerTxidLeafPerList, SingleCommitmentProofsData,
+    TransactProofData, TxidMerklerootIndex,
 };
 
 const JSON_RPC_VERSION: &str = "2.0";
@@ -38,6 +42,10 @@ pub enum PoiJsonRpcMethod {
     ValidatePoiMerkleroots,
     /// Submit transact proof method.
     SubmitTransactProof,
+    /// Submit single-commitment proofs method.
+    SubmitSingleCommitmentProofs,
+    /// POI statuses per list method.
+    PoisPerList,
 }
 
 impl PoiJsonRpcMethod {
@@ -53,6 +61,8 @@ impl PoiJsonRpcMethod {
             Self::ValidateTxidMerkleroot => "ppoi_validate_txid_merkleroot",
             Self::ValidatePoiMerkleroots => "ppoi_validate_poi_merkleroots",
             Self::SubmitTransactProof => "ppoi_submit_transact_proof",
+            Self::SubmitSingleCommitmentProofs => "ppoi_submit_single_commitment_proofs",
+            Self::PoisPerList => "ppoi_pois_per_list",
         }
     }
 }
@@ -72,6 +82,8 @@ impl FromStr for PoiJsonRpcMethod {
             "ppoi_validate_txid_merkleroot" => Ok(Self::ValidateTxidMerkleroot),
             "ppoi_validate_poi_merkleroots" => Ok(Self::ValidatePoiMerkleroots),
             "ppoi_submit_transact_proof" => Ok(Self::SubmitTransactProof),
+            "ppoi_submit_single_commitment_proofs" => Ok(Self::SubmitSingleCommitmentProofs),
+            "ppoi_pois_per_list" => Ok(Self::PoisPerList),
             unknown => Err(PoiError::UnknownPoiJsonRpcMethod(unknown.to_owned())),
         }
     }
@@ -446,6 +458,88 @@ impl PoiSubmitTransactProofParams {
     }
 }
 
+/// Params for `ppoi_submit_single_commitment_proofs`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PoiSubmitSingleCommitmentProofsParams {
+    chain_params: PoiChainParams,
+    single_commitment_proofs_data: SingleCommitmentProofsData,
+}
+
+impl PoiSubmitSingleCommitmentProofsParams {
+    /// Creates typed `ppoi_submit_single_commitment_proofs` params.
+    #[must_use]
+    pub fn new(
+        chain_params: PoiChainParams,
+        single_commitment_proofs_data: SingleCommitmentProofsData,
+    ) -> Self {
+        Self { chain_params, single_commitment_proofs_data }
+    }
+
+    /// Returns the shared chain params.
+    #[must_use]
+    pub const fn chain_params(&self) -> PoiChainParams {
+        self.chain_params
+    }
+
+    /// Returns the single-commitment proof payload.
+    #[must_use]
+    pub const fn single_commitment_proofs_data(&self) -> &SingleCommitmentProofsData {
+        &self.single_commitment_proofs_data
+    }
+}
+
+/// Params for `ppoi_pois_per_list`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PoiPoisPerListParams {
+    chain_params: PoiChainParams,
+    list_keys: Vec<PoiListKey>,
+    blinded_commitment_datas: Vec<BlindedCommitmentData>,
+}
+
+impl PoiPoisPerListParams {
+    /// Creates typed `ppoi_pois_per_list` params.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if no list keys or blinded commitments are provided.
+    pub fn new(
+        chain_params: PoiChainParams,
+        list_keys: Vec<PoiListKey>,
+        blinded_commitment_datas: Vec<BlindedCommitmentData>,
+    ) -> Result<Self, PoiError> {
+        if list_keys.is_empty() {
+            return Err(PoiError::InvalidPoiJsonRpcRequest(
+                "ppoi_pois_per_list listKeys must not be empty",
+            ));
+        }
+        if blinded_commitment_datas.is_empty() {
+            return Err(PoiError::InvalidPoiJsonRpcRequest(
+                "ppoi_pois_per_list blindedCommitmentDatas must not be empty",
+            ));
+        }
+
+        Ok(Self { chain_params, list_keys, blinded_commitment_datas })
+    }
+
+    /// Returns the shared chain params.
+    #[must_use]
+    pub const fn chain_params(&self) -> PoiChainParams {
+        self.chain_params
+    }
+
+    /// Returns the requested list keys.
+    #[must_use]
+    pub fn list_keys(&self) -> &[PoiListKey] {
+        &self.list_keys
+    }
+
+    /// Returns the requested blinded commitment data.
+    #[must_use]
+    pub fn blinded_commitment_datas(&self) -> &[BlindedCommitmentData] {
+        &self.blinded_commitment_datas
+    }
+}
+
 /// Opaque POI synced event payload.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PoiSyncedListEvent(serde_json::Value);
@@ -762,6 +856,53 @@ impl PoiMerkleProof {
     }
 }
 
+/// Parsed `ppoi_pois_per_list` status map keyed by blinded commitment and list key.
+///
+/// A missing blinded commitment or list key is absent from the map and reported as `None`
+/// by [`Self::get`], distinct from any reported [`PoiStatus`] such as [`PoiStatus::Missing`]
+/// or [`PoiStatus::Valid`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PoiPoisPerListResponse {
+    statuses: HashMap<BlindedCommitment, HashMap<PoiListKey, PoiStatus>>,
+}
+
+impl PoiPoisPerListResponse {
+    /// Creates a parsed `ppoi_pois_per_list` status map.
+    #[must_use]
+    pub fn new(statuses: HashMap<BlindedCommitment, HashMap<PoiListKey, PoiStatus>>) -> Self {
+        Self { statuses }
+    }
+
+    /// Returns all parsed statuses keyed by blinded commitment and list key.
+    #[must_use]
+    pub fn statuses(&self) -> &HashMap<BlindedCommitment, HashMap<PoiListKey, PoiStatus>> {
+        &self.statuses
+    }
+
+    /// Returns the list statuses reported for one blinded commitment, if present.
+    #[must_use]
+    pub fn for_blinded_commitment(
+        &self,
+        blinded_commitment: &BlindedCommitment,
+    ) -> Option<&HashMap<PoiListKey, PoiStatus>> {
+        self.statuses.get(blinded_commitment)
+    }
+
+    /// Returns the status for one blinded commitment and list key, if reported.
+    ///
+    /// `None` means the response did not include that blinded commitment or list key.
+    #[must_use]
+    pub fn get(
+        &self,
+        blinded_commitment: &BlindedCommitment,
+        list_key: &PoiListKey,
+    ) -> Option<PoiStatus> {
+        self.for_blinded_commitment(blinded_commitment)
+            .and_then(|list_statuses| list_statuses.get(list_key))
+            .copied()
+    }
+}
+
 /// Method-safe POI JSON-RPC request builder input.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PoiJsonRpcRequest {
@@ -831,6 +972,20 @@ pub enum PoiJsonRpcRequest {
         /// Method-specific typed params.
         params: Box<PoiSubmitTransactProofParams>,
     },
+    /// Builds a `ppoi_submit_single_commitment_proofs` request.
+    SubmitSingleCommitmentProofs {
+        /// JSON-RPC request id.
+        id: u64,
+        /// Method-specific typed params.
+        params: Box<PoiSubmitSingleCommitmentProofsParams>,
+    },
+    /// Builds a `ppoi_pois_per_list` request.
+    PoisPerList {
+        /// JSON-RPC request id.
+        id: u64,
+        /// Method-specific typed params.
+        params: Box<PoiPoisPerListParams>,
+    },
 }
 
 impl PoiJsonRpcRequest {
@@ -848,6 +1003,10 @@ impl PoiJsonRpcRequest {
             Self::ValidateTxidMerkleroot { .. } => PoiJsonRpcMethod::ValidateTxidMerkleroot,
             Self::ValidatePoiMerkleroots { .. } => PoiJsonRpcMethod::ValidatePoiMerkleroots,
             Self::SubmitTransactProof { .. } => PoiJsonRpcMethod::SubmitTransactProof,
+            Self::SubmitSingleCommitmentProofs { .. } => {
+                PoiJsonRpcMethod::SubmitSingleCommitmentProofs
+            }
+            Self::PoisPerList { .. } => PoiJsonRpcMethod::PoisPerList,
         }
     }
 
@@ -864,7 +1023,9 @@ impl PoiJsonRpcRequest {
             | Self::ValidatedTxid { id, .. }
             | Self::ValidateTxidMerkleroot { id, .. }
             | Self::ValidatePoiMerkleroots { id, .. }
-            | Self::SubmitTransactProof { id, .. } => *id,
+            | Self::SubmitTransactProof { id, .. }
+            | Self::SubmitSingleCommitmentProofs { id, .. }
+            | Self::PoisPerList { id, .. } => *id,
         }
     }
 }
@@ -971,6 +1132,61 @@ struct PoiSubmitTransactProofParamsWire {
     list_key: String,
     #[serde(rename = "transactProofData")]
     transact_proof_data: TransactProofDataWire,
+}
+
+#[derive(Debug, Serialize)]
+struct PoiSubmitSingleCommitmentProofsParamsWire {
+    #[serde(flatten)]
+    chain: ChainParamsWire,
+    #[serde(rename = "singleCommitmentProofsData")]
+    single_commitment_proofs_data: SingleCommitmentProofsDataWire,
+}
+
+#[derive(Debug, Serialize)]
+struct SingleCommitmentProofsDataWire {
+    commitment: String,
+    npk: String,
+    #[serde(rename = "utxoTreeIn")]
+    utxo_tree_in: u64,
+    #[serde(rename = "utxoTreeOut")]
+    utxo_tree_out: u64,
+    #[serde(rename = "utxoPositionOut")]
+    utxo_position_out: u64,
+    #[serde(rename = "railgunTxid")]
+    railgun_txid: String,
+    pois: BTreeMap<String, BTreeMap<String, SingleCommitmentProofWire>>,
+}
+
+#[derive(Debug, Serialize)]
+struct SingleCommitmentProofWire {
+    #[serde(rename = "snarkProof")]
+    snark_proof: Groth16ProofWire,
+    #[serde(rename = "txidMerkleroot")]
+    txid_merkleroot: String,
+    #[serde(rename = "poiMerkleroots")]
+    poi_merkleroots: Vec<String>,
+    #[serde(rename = "blindedCommitmentsOut")]
+    blinded_commitments_out: Vec<String>,
+    #[serde(rename = "railgunTxidIfHasUnshield")]
+    railgun_txid_if_has_unshield: String,
+}
+
+#[derive(Debug, Serialize)]
+struct PoiPoisPerListParamsWire {
+    #[serde(flatten)]
+    chain: ChainParamsWire,
+    #[serde(rename = "listKeys")]
+    list_keys: Vec<String>,
+    #[serde(rename = "blindedCommitmentDatas")]
+    blinded_commitment_datas: Vec<BlindedCommitmentDataWire>,
+}
+
+#[derive(Debug, Serialize)]
+struct BlindedCommitmentDataWire {
+    #[serde(rename = "blindedCommitment")]
+    blinded_commitment: String,
+    #[serde(rename = "type")]
+    commitment_type: &'static str,
 }
 
 #[allow(clippy::struct_field_names)]
@@ -1152,11 +1368,44 @@ fn parse_railgun_txid_response(value: &str) -> Result<RailgunTxid, PoiError> {
 }
 
 fn encode_field_hex(value: &BigUint) -> String {
+    encode_bytes_hex(&encode_field_bytes(value))
+}
+
+fn encode_field_hex_bare(value: &BigUint) -> String {
+    hex::encode(encode_field_bytes(value))
+}
+
+fn encode_field_bytes(value: &BigUint) -> [u8; 32] {
     let bytes = value.to_bytes_be();
     let mut padded = [0_u8; 32];
     let start = 32 - bytes.len();
     padded[start..].copy_from_slice(&bytes);
-    encode_bytes_hex(&padded)
+    padded
+}
+
+fn encode_railgun_txid_if_has_unshield(txid: &RailgunTxid) -> String {
+    if txid.value() == &BigUint::from(0_u8) {
+        "0x00".to_owned()
+    } else {
+        encode_field_hex(txid.value())
+    }
+}
+
+fn encode_single_commitment_pois(
+    pois: &PreTransactionPoisPerTxidLeafPerList,
+) -> BTreeMap<String, BTreeMap<String, SingleCommitmentProofWire>> {
+    pois.as_map()
+        .iter()
+        .map(|(list_key, txid_map)| {
+            let encoded_list = txid_map
+                .iter()
+                .map(|(txid_leaf_hash, proof)| {
+                    (encode_root_hex(txid_leaf_hash.hash().as_bytes()), proof.into())
+                })
+                .collect();
+            (list_key.to_string(), encoded_list)
+        })
+        .collect()
 }
 
 fn decode_fixed_hex<const N: usize>(
@@ -1201,6 +1450,46 @@ impl From<&TransactProofData> for TransactProofDataWire {
             railgun_txid_if_has_unshield: encode_field_hex(
                 value.railgun_txid_if_has_unshield().value(),
             ),
+        }
+    }
+}
+
+impl From<&PreTransactionPoi> for SingleCommitmentProofWire {
+    fn from(value: &PreTransactionPoi) -> Self {
+        Self {
+            snark_proof: Groth16ProofWire {
+                pi_a: value.snark_proof().pi_a().clone(),
+                pi_b: value.snark_proof().pi_b().clone(),
+                pi_c: value.snark_proof().pi_c().clone(),
+            },
+            txid_merkleroot: encode_root_hex(value.txid_merkleroot().as_bytes()),
+            poi_merkleroots: value
+                .poi_merkleroots()
+                .iter()
+                .map(|root| encode_root_hex(root.as_bytes()))
+                .collect(),
+            blinded_commitments_out: value
+                .blinded_commitments_out()
+                .iter()
+                .map(|commitment| encode_field_hex(commitment.value()))
+                .collect(),
+            railgun_txid_if_has_unshield: encode_railgun_txid_if_has_unshield(
+                value.railgun_txid_if_has_unshield(),
+            ),
+        }
+    }
+}
+
+impl From<&SingleCommitmentProofsData> for SingleCommitmentProofsDataWire {
+    fn from(value: &SingleCommitmentProofsData) -> Self {
+        Self {
+            commitment: encode_field_hex(value.commitment().value()),
+            npk: encode_field_hex(value.npk().value()),
+            utxo_tree_in: value.utxo_tree_in(),
+            utxo_tree_out: value.utxo_tree_out(),
+            utxo_position_out: value.utxo_position_out(),
+            railgun_txid: encode_field_hex_bare(value.railgun_txid().value()),
+            pois: encode_single_commitment_pois(value.pois()),
         }
     }
 }
@@ -1455,7 +1744,49 @@ pub fn serialize_poi_json_rpc_request(payload: &PoiJsonRpcRequest) -> Result<Str
             },
             *id,
         ),
+        PoiJsonRpcRequest::SubmitSingleCommitmentProofs { id, params } => {
+            serialize_submit_single_commitment_proofs_request(params, *id)
+        }
+        PoiJsonRpcRequest::PoisPerList { id, params } => {
+            serialize_pois_per_list_request(params, *id)
+        }
     }
+}
+
+fn serialize_submit_single_commitment_proofs_request(
+    params: &PoiSubmitSingleCommitmentProofsParams,
+    id: u64,
+) -> Result<String, PoiError> {
+    serialize_request(
+        PoiJsonRpcMethod::SubmitSingleCommitmentProofs,
+        PoiSubmitSingleCommitmentProofsParamsWire {
+            chain: params.chain_params().into(),
+            single_commitment_proofs_data: params.single_commitment_proofs_data().into(),
+        },
+        id,
+    )
+}
+
+fn serialize_pois_per_list_request(
+    params: &PoiPoisPerListParams,
+    id: u64,
+) -> Result<String, PoiError> {
+    serialize_request(
+        PoiJsonRpcMethod::PoisPerList,
+        PoiPoisPerListParamsWire {
+            chain: params.chain_params().into(),
+            list_keys: params.list_keys().iter().map(ToString::to_string).collect(),
+            blinded_commitment_datas: params
+                .blinded_commitment_datas()
+                .iter()
+                .map(|data| BlindedCommitmentDataWire {
+                    blinded_commitment: encode_field_hex(data.blinded_commitment().value()),
+                    commitment_type: data.commitment_type().as_wire(),
+                })
+                .collect(),
+        },
+        id,
+    )
 }
 
 /// Parses a canonical POI JSON-RPC health response.
@@ -1551,12 +1882,32 @@ pub fn parse_poi_validation_response_payload(payload: &str) -> Result<bool, PoiE
     parse_response_result(payload)
 }
 
-/// Parses a canonical POI JSON-RPC success response for proof submission.
+/// Parses a canonical POI JSON-RPC statuses-per-list response.
 ///
 /// # Errors
 ///
-/// Returns an error if the JSON-RPC response is malformed.
-pub fn parse_poi_submit_transact_proof_response_payload(payload: &str) -> Result<(), PoiError> {
+/// Returns an error if the JSON-RPC response is malformed, a returned blinded commitment or list
+/// key is invalid, or a returned status string is unknown.
+pub fn parse_poi_pois_per_list_response_payload(
+    payload: &str,
+) -> Result<PoiPoisPerListResponse, PoiError> {
+    let raw = parse_response_result::<HashMap<String, HashMap<String, String>>>(payload)?;
+    let mut statuses = HashMap::with_capacity(raw.len());
+
+    for (blinded_commitment, list_statuses) in raw {
+        let blinded_commitment = parse_blinded_commitment_response(&blinded_commitment)?;
+        let mut parsed_statuses = HashMap::with_capacity(list_statuses.len());
+        for (list_key, status) in list_statuses {
+            parsed_statuses
+                .insert(parse_list_key_response(&list_key)?, status.parse::<PoiStatus>()?);
+        }
+        statuses.insert(blinded_commitment, parsed_statuses);
+    }
+
+    Ok(PoiPoisPerListResponse::new(statuses))
+}
+
+fn parse_ack_response_payload(payload: &str) -> Result<(), PoiError> {
     let response: JsonRpcResponseWire<serde_json::Value> =
         serde_json::from_str(payload).map_err(|_| PoiError::InvalidPoiJsonRpcResponseJson)?;
     if response.jsonrpc != JSON_RPC_VERSION {
@@ -1570,28 +1921,67 @@ pub fn parse_poi_submit_transact_proof_response_payload(payload: &str) -> Result
     Ok(())
 }
 
+/// Parses a canonical POI JSON-RPC success response for proof submission.
+///
+/// # Errors
+///
+/// Returns an error if the JSON-RPC response is malformed.
+pub fn parse_poi_submit_transact_proof_response_payload(payload: &str) -> Result<(), PoiError> {
+    parse_ack_response_payload(payload)
+}
+
+/// Parses a canonical POI JSON-RPC success response for single-commitment proof submission.
+///
+/// Accepts either a missing or null result.
+///
+/// # Errors
+///
+/// Returns an error if the JSON-RPC response is malformed.
+pub fn parse_poi_submit_single_commitment_proofs_response_payload(
+    payload: &str,
+) -> Result<(), PoiError> {
+    parse_ack_response_payload(payload)
+}
+
 #[cfg(test)]
 mod tests {
     use num_bigint::BigUint;
     use railgunners_types::{
-        ChainId, ChainType, Groth16Proof, MerkleNodeHash, MerkleRoot, RailgunTxid, TxidVersion,
+        ChainId, ChainType, Groth16Proof, MerkleNodeHash, MerkleRoot, NoteCommitment,
+        NotePublicKey, RailgunTxid, TxidVersion,
     };
 
     use super::{
         PoiChainParams, PoiError, PoiEventsParams, PoiJsonRpcMethod, PoiJsonRpcRequest,
-        PoiMerkleProofsParams, PoiSubmitTransactProofParams, PoiTransactProofsParams,
-        PoiValidatePoiMerklerootsParams, PoiValidateTxidMerklerootParams,
-        parse_poi_health_response_payload, parse_poi_merkle_proofs_response_payload,
-        parse_poi_node_status_response_payload, parse_poi_submit_transact_proof_response_payload,
+        PoiMerkleProofsParams, PoiPoisPerListParams, PoiSubmitSingleCommitmentProofsParams,
+        PoiSubmitTransactProofParams, PoiTransactProofsParams, PoiValidatePoiMerklerootsParams,
+        PoiValidateTxidMerklerootParams, parse_poi_health_response_payload,
+        parse_poi_merkle_proofs_response_payload, parse_poi_node_status_response_payload,
+        parse_poi_pois_per_list_response_payload,
+        parse_poi_submit_single_commitment_proofs_response_payload,
+        parse_poi_submit_transact_proof_response_payload,
         parse_poi_transact_proofs_response_payload, parse_poi_validated_txid_response_payload,
         parse_poi_validation_response_payload, serialize_poi_json_rpc_request,
     };
-    use crate::{BlindedCommitment, PoiListKey, TransactProofData, TxidMerklerootIndex};
+    use crate::{
+        BlindedCommitment, BlindedCommitmentData, BlindedCommitmentType, PoiListKey, PoiStatus,
+        PreTransactionPoi, PreTransactionPoisPerTxidLeafPerList, SingleCommitmentProofsData,
+        TransactProofData, TxidLeafHash, TxidMerklerootIndex,
+    };
 
     fn chain_params() -> PoiChainParams {
         PoiChainParams::new(
             ChainType::new(0),
             ChainId::new(1)
+                .unwrap_or_else(|error| panic!("test chain id should validate: {error}")),
+            TxidVersion::V2PoseidonMerkle,
+        )
+    }
+
+    fn sepolia_chain_params() -> PoiChainParams {
+        PoiChainParams::new(
+            ChainType::new(0),
+            ChainId::new(11_155_111)
                 .unwrap_or_else(|error| panic!("test chain id should validate: {error}")),
             TxidVersion::V2PoseidonMerkle,
         )
@@ -1632,12 +2022,169 @@ mod tests {
         .unwrap_or_else(|error| panic!("test transact proof data should construct: {error}"))
     }
 
+    fn proof() -> Groth16Proof {
+        Groth16Proof::new(
+            ["a0".to_owned(), "a1".to_owned()],
+            [["b00".to_owned(), "b01".to_owned()], ["b10".to_owned(), "b11".to_owned()]],
+            ["c0".to_owned(), "c1".to_owned()],
+        )
+    }
+
+    fn decode_fixture_hex_32(value: &str) -> [u8; 32] {
+        let bytes =
+            hex::decode(value).unwrap_or_else(|error| panic!("fixture hex should decode: {error}"));
+        bytes.try_into().unwrap_or_else(|_| panic!("fixture hex should be 32 bytes"))
+    }
+
+    fn field_from_fixture_hex(value: &str) -> BigUint {
+        BigUint::from_bytes_be(&decode_fixture_hex_32(value))
+    }
+
+    fn root_from_fixture_hex(value: &str) -> MerkleRoot {
+        MerkleRoot::new(decode_fixture_hex_32(value))
+    }
+
+    fn single_commitment_params_with_pois(
+        pois: PreTransactionPoisPerTxidLeafPerList,
+    ) -> PoiSubmitSingleCommitmentProofsParams {
+        let data = SingleCommitmentProofsData::new(
+            NoteCommitment::new(BigUint::from(1_u8))
+                .unwrap_or_else(|error| panic!("fixture commitment should validate: {error}")),
+            NotePublicKey::new(BigUint::from(2_u8))
+                .unwrap_or_else(|error| panic!("fixture npk should validate: {error}")),
+            0,
+            1,
+            2,
+            txid(3),
+            pois,
+        )
+        .unwrap_or_else(|error| panic!("fixture proof data should construct: {error}"));
+
+        PoiSubmitSingleCommitmentProofsParams::new(chain_params(), data)
+    }
+
+    fn minimal_single_commitment_params(
+        snark_proof: Groth16Proof,
+        unshield_txid: RailgunTxid,
+    ) -> PoiSubmitSingleCommitmentProofsParams {
+        let mut pois = PreTransactionPoisPerTxidLeafPerList::default();
+        let proof = PreTransactionPoi::new(
+            snark_proof,
+            root(1),
+            vec![root(2)],
+            vec![blinded(3)],
+            unshield_txid,
+        )
+        .unwrap_or_else(|error| panic!("fixture pre-transaction POI should construct: {error}"));
+        pois.insert(
+            list_key(),
+            TxidLeafHash::parse("1111111111111111111111111111111111111111111111111111111111111111")
+                .unwrap_or_else(|error| panic!("fixture leaf hash should parse: {error}")),
+            proof,
+        );
+
+        single_commitment_params_with_pois(pois)
+    }
+
+    fn reference_single_commitment_params() -> PoiSubmitSingleCommitmentProofsParams {
+        let proof = PreTransactionPoi::new(
+            Groth16Proof::new(
+                [
+                    "13766471856281251472923302905099603168301598594631438526482227084351434874784"
+                        .to_owned(),
+                    "8588729525737659890182759996444901624839043933579336012761314740925805937052"
+                        .to_owned(),
+                ],
+                [
+                    [
+                        "14369045691397547776662456281960288655359320266442203106166271127565009565977"
+                            .to_owned(),
+                        "13979602192554711032664475121727723415005805236727028063872064436784678703054"
+                            .to_owned(),
+                    ],
+                    [
+                        "19941723190973813766411664236004793025252825360816561816851087470547847175501"
+                            .to_owned(),
+                        "17786622999411477509388993850683907602108444106094119333080295444943292227976"
+                            .to_owned(),
+                    ],
+                ],
+                [
+                    "640379350533687394488172632727298795692314074384434085471944446397998938790"
+                        .to_owned(),
+                    "20177179856562770201382212249372199931536044097005309916738846107336280050881"
+                        .to_owned(),
+                ],
+            ),
+            root_from_fixture_hex(
+                "171280a4deabf34cc6d73713225ece6565516313f4475a07177d0736e2b4eaa4",
+            ),
+            vec![root_from_fixture_hex(
+                "284d03b4f4e545a9bf5259162f0d5103c1598c98217b84ec51589610d94f7071",
+            )],
+            vec![
+                BlindedCommitment::parse(
+                    "1441c994c1336075c8fc3687235e583fb5fa37e561184585bac31e3c029a46eb",
+                )
+                .unwrap_or_else(|error| panic!("fixture blinded commitment should parse: {error}")),
+                BlindedCommitment::parse(
+                    "19f596cb35c783ce81498026696fae8f84de0937f68354ef29a08bf8c01e3f38",
+                )
+                .unwrap_or_else(|error| panic!("fixture blinded commitment should parse: {error}")),
+            ],
+            RailgunTxid::new(field_from_fixture_hex(
+                "0fefd169291c1deec2affa8dcbfbee4a4bbeddfc3b5723c031665ba631725c62",
+            ))
+            .unwrap_or_else(|error| panic!("fixture railgun txid should validate: {error}")),
+        )
+        .unwrap_or_else(|error| panic!("fixture pre-transaction POI should construct: {error}"));
+
+        let mut pois = PreTransactionPoisPerTxidLeafPerList::default();
+        pois.insert(
+            list_key(),
+            TxidLeafHash::new(MerkleNodeHash::new(decode_fixture_hex_32(
+                "136f24c883d58d7130d8e001a043bad3b2b09a36104bec5b6a0f8181b7d0fa70",
+            ))),
+            proof,
+        );
+
+        let data = SingleCommitmentProofsData::new(
+            NoteCommitment::new(field_from_fixture_hex(
+                "2c5acad8f41f95a2795997353f6cdb0838493cd5604f8ddc1859a468233e15ac",
+            ))
+            .unwrap_or_else(|error| panic!("fixture commitment should validate: {error}")),
+            NotePublicKey::new(field_from_fixture_hex(
+                "0630ebf7bb25061ed25456a453912fd502a5b8ebc19ca3f8b88cb51ef6b88c92",
+            ))
+            .unwrap_or_else(|error| panic!("fixture npk should validate: {error}")),
+            0,
+            0,
+            69,
+            RailgunTxid::new(field_from_fixture_hex(
+                "0fefd169291c1deec2affa8dcbfbee4a4bbeddfc3b5723c031665ba631725c62",
+            ))
+            .unwrap_or_else(|error| panic!("fixture railgun txid should validate: {error}")),
+            pois,
+        )
+        .unwrap_or_else(|error| panic!("fixture proof data should construct: {error}"));
+
+        PoiSubmitSingleCommitmentProofsParams::new(sepolia_chain_params(), data)
+    }
+
     #[test]
     fn method_parser_accepts_supported_values() {
         assert_eq!("ppoi_health".parse::<PoiJsonRpcMethod>(), Ok(PoiJsonRpcMethod::Health));
         assert_eq!(
             "ppoi_merkle_proofs".parse::<PoiJsonRpcMethod>(),
             Ok(PoiJsonRpcMethod::MerkleProofs)
+        );
+        assert_eq!(
+            "ppoi_submit_single_commitment_proofs".parse::<PoiJsonRpcMethod>(),
+            Ok(PoiJsonRpcMethod::SubmitSingleCommitmentProofs)
+        );
+        assert_eq!(
+            "ppoi_pois_per_list".parse::<PoiJsonRpcMethod>(),
+            Ok(PoiJsonRpcMethod::PoisPerList)
         );
     }
 
@@ -1941,6 +2488,280 @@ mod tests {
             error,
             PoiError::InvalidHexEncoding(
                 "railgun txid must be exactly 32 bytes of hex in JSON-RPC response"
+            )
+        );
+    }
+
+    #[test]
+    fn submit_single_commitment_proofs_request_matches_reference_shape() {
+        let params = reference_single_commitment_params();
+        let payload =
+            serialize_poi_json_rpc_request(&PoiJsonRpcRequest::SubmitSingleCommitmentProofs {
+                id: 17,
+                params: Box::new(params),
+            })
+            .unwrap_or_else(|error| {
+                panic!("submit single commitment request should serialize: {error}")
+            });
+
+        assert_eq!(
+            payload,
+            r#"{"jsonrpc":"2.0","method":"ppoi_submit_single_commitment_proofs","params":{"chainType":"0","chainID":"11155111","txidVersion":"V2_PoseidonMerkle","singleCommitmentProofsData":{"commitment":"0x2c5acad8f41f95a2795997353f6cdb0838493cd5604f8ddc1859a468233e15ac","npk":"0x0630ebf7bb25061ed25456a453912fd502a5b8ebc19ca3f8b88cb51ef6b88c92","utxoTreeIn":0,"utxoTreeOut":0,"utxoPositionOut":69,"railgunTxid":"0fefd169291c1deec2affa8dcbfbee4a4bbeddfc3b5723c031665ba631725c62","pois":{"efc6ddb59c098a13fb2b618fdae94c1c3a807abc8fb1837c93620c9143ee9e88":{"136f24c883d58d7130d8e001a043bad3b2b09a36104bec5b6a0f8181b7d0fa70":{"snarkProof":{"pi_a":["13766471856281251472923302905099603168301598594631438526482227084351434874784","8588729525737659890182759996444901624839043933579336012761314740925805937052"],"pi_b":[["14369045691397547776662456281960288655359320266442203106166271127565009565977","13979602192554711032664475121727723415005805236727028063872064436784678703054"],["19941723190973813766411664236004793025252825360816561816851087470547847175501","17786622999411477509388993850683907602108444106094119333080295444943292227976"]],"pi_c":["640379350533687394488172632727298795692314074384434085471944446397998938790","20177179856562770201382212249372199931536044097005309916738846107336280050881"]},"txidMerkleroot":"171280a4deabf34cc6d73713225ece6565516313f4475a07177d0736e2b4eaa4","poiMerkleroots":["284d03b4f4e545a9bf5259162f0d5103c1598c98217b84ec51589610d94f7071"],"blindedCommitmentsOut":["0x1441c994c1336075c8fc3687235e583fb5fa37e561184585bac31e3c029a46eb","0x19f596cb35c783ce81498026696fae8f84de0937f68354ef29a08bf8c01e3f38"],"railgunTxidIfHasUnshield":"0x0fefd169291c1deec2affa8dcbfbee4a4bbeddfc3b5723c031665ba631725c62"}}}}},"id":17}"#
+        );
+    }
+
+    #[test]
+    fn pois_per_list_request_matches_reference_shape() {
+        let params = PoiPoisPerListParams::new(
+            sepolia_chain_params(),
+            vec![list_key()],
+            vec![
+                BlindedCommitmentData::new(
+                    BlindedCommitment::parse(
+                        "1441c994c1336075c8fc3687235e583fb5fa37e561184585bac31e3c029a46eb",
+                    )
+                    .unwrap_or_else(|error| {
+                        panic!("fixture blinded commitment should parse: {error}")
+                    }),
+                    BlindedCommitmentType::Transact,
+                ),
+                BlindedCommitmentData::new(
+                    BlindedCommitment::parse(
+                        "19f596cb35c783ce81498026696fae8f84de0937f68354ef29a08bf8c01e3f38",
+                    )
+                    .unwrap_or_else(|error| {
+                        panic!("fixture blinded commitment should parse: {error}")
+                    }),
+                    BlindedCommitmentType::Shield,
+                ),
+                BlindedCommitmentData::new(
+                    BlindedCommitment::parse(
+                        "0fefd169291c1deec2affa8dcbfbee4a4bbeddfc3b5723c031665ba631725c62",
+                    )
+                    .unwrap_or_else(|error| {
+                        panic!("fixture blinded commitment should parse: {error}")
+                    }),
+                    BlindedCommitmentType::Unshield,
+                ),
+            ],
+        )
+        .unwrap_or_else(|error| panic!("pois per list params should construct: {error}"));
+        let payload = serialize_poi_json_rpc_request(&PoiJsonRpcRequest::PoisPerList {
+            id: 13,
+            params: Box::new(params),
+        })
+        .unwrap_or_else(|error| panic!("pois per list request should serialize: {error}"));
+
+        assert_eq!(
+            payload,
+            r#"{"jsonrpc":"2.0","method":"ppoi_pois_per_list","params":{"chainType":"0","chainID":"11155111","txidVersion":"V2_PoseidonMerkle","listKeys":["efc6ddb59c098a13fb2b618fdae94c1c3a807abc8fb1837c93620c9143ee9e88"],"blindedCommitmentDatas":[{"blindedCommitment":"0x1441c994c1336075c8fc3687235e583fb5fa37e561184585bac31e3c029a46eb","type":"Transact"},{"blindedCommitment":"0x19f596cb35c783ce81498026696fae8f84de0937f68354ef29a08bf8c01e3f38","type":"Shield"},{"blindedCommitment":"0x0fefd169291c1deec2affa8dcbfbee4a4bbeddfc3b5723c031665ba631725c62","type":"Unshield"}]},"id":13}"#
+        );
+    }
+
+    #[test]
+    fn single_commitment_submit_response_accepts_null_and_missing_result() {
+        parse_poi_submit_single_commitment_proofs_response_payload(
+            r#"{"jsonrpc":"2.0","result":null,"id":1}"#,
+        )
+        .unwrap_or_else(|error| panic!("null result should be accepted: {error}"));
+        parse_poi_submit_single_commitment_proofs_response_payload(r#"{"jsonrpc":"2.0","id":1}"#)
+            .unwrap_or_else(|error| panic!("missing result should be accepted: {error}"));
+    }
+
+    #[test]
+    fn single_commitment_submit_response_preserves_remote_error() {
+        let Err(error) = parse_poi_submit_single_commitment_proofs_response_payload(
+            r#"{"jsonrpc":"2.0","error":{"code":-32003,"message":"bad proof"},"id":1}"#,
+        ) else {
+            panic!("remote error should fail");
+        };
+
+        assert_eq!(
+            error,
+            PoiError::PoiJsonRpcRemoteError { code: -32003, message: "bad proof".to_owned() }
+        );
+    }
+
+    #[test]
+    fn pois_per_list_response_parses_reported_statuses() {
+        let response = parse_poi_pois_per_list_response_payload(
+            r#"{"jsonrpc":"2.0","result":{"0x1441c994c1336075c8fc3687235e583fb5fa37e561184585bac31e3c029a46eb":{"efc6ddb59c098a13fb2b618fdae94c1c3a807abc8fb1837c93620c9143ee9e88":"Valid","aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa":"ProofSubmitted"},"0x19f596cb35c783ce81498026696fae8f84de0937f68354ef29a08bf8c01e3f38":{"efc6ddb59c098a13fb2b618fdae94c1c3a807abc8fb1837c93620c9143ee9e88":"ShieldBlocked"}},"id":13}"#,
+        )
+        .unwrap_or_else(|error| panic!("pois per list response should parse: {error}"));
+
+        let first = BlindedCommitment::parse(
+            "1441c994c1336075c8fc3687235e583fb5fa37e561184585bac31e3c029a46eb",
+        )
+        .unwrap_or_else(|error| panic!("fixture blinded commitment should parse: {error}"));
+        let second = BlindedCommitment::parse(
+            "19f596cb35c783ce81498026696fae8f84de0937f68354ef29a08bf8c01e3f38",
+        )
+        .unwrap_or_else(|error| panic!("fixture blinded commitment should parse: {error}"));
+        let other_list_key =
+            PoiListKey::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+                .unwrap_or_else(|error| panic!("fixture list key should parse: {error}"));
+
+        assert_eq!(response.get(&first, &list_key()), Some(PoiStatus::Valid));
+        assert_eq!(response.get(&first, &other_list_key), Some(PoiStatus::ProofSubmitted));
+        assert_eq!(response.get(&second, &list_key()), Some(PoiStatus::ShieldBlocked));
+        assert_eq!(response.get(&second, &other_list_key), None);
+        assert_eq!(
+            response.for_blinded_commitment(&first).map(std::collections::HashMap::len),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn pois_per_list_missing_list_remains_distinguishable_from_valid() {
+        let response = parse_poi_pois_per_list_response_payload(
+            r#"{"jsonrpc":"2.0","result":{"0x1441c994c1336075c8fc3687235e583fb5fa37e561184585bac31e3c029a46eb":{"efc6ddb59c098a13fb2b618fdae94c1c3a807abc8fb1837c93620c9143ee9e88":"Valid"}},"id":13}"#,
+        )
+        .unwrap_or_else(|error| panic!("pois per list response should parse: {error}"));
+
+        let blinded_commitment = BlindedCommitment::parse(
+            "1441c994c1336075c8fc3687235e583fb5fa37e561184585bac31e3c029a46eb",
+        )
+        .unwrap_or_else(|error| panic!("fixture blinded commitment should parse: {error}"));
+        let missing_list_key =
+            PoiListKey::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+                .unwrap_or_else(|error| panic!("fixture list key should parse: {error}"));
+
+        assert_eq!(response.get(&blinded_commitment, &list_key()), Some(PoiStatus::Valid));
+        assert_eq!(response.get(&blinded_commitment, &missing_list_key), None);
+        assert_ne!(response.get(&blinded_commitment, &missing_list_key), Some(PoiStatus::Valid));
+    }
+
+    #[test]
+    fn pois_per_list_response_rejects_unknown_status() {
+        let Err(error) = parse_poi_pois_per_list_response_payload(
+            r#"{"jsonrpc":"2.0","result":{"0x1441c994c1336075c8fc3687235e583fb5fa37e561184585bac31e3c029a46eb":{"efc6ddb59c098a13fb2b618fdae94c1c3a807abc8fb1837c93620c9143ee9e88":"DefinitelyNotAStatus"}},"id":1}"#,
+        ) else {
+            panic!("unknown status should fail");
+        };
+
+        assert_eq!(error, PoiError::UnknownPoiStatus("DefinitelyNotAStatus".to_owned()));
+    }
+
+    #[test]
+    fn submit_single_commitment_proofs_encodes_zero_and_nonzero_unshield() {
+        let zero_payload =
+            serialize_poi_json_rpc_request(&PoiJsonRpcRequest::SubmitSingleCommitmentProofs {
+                id: 1,
+                params: Box::new(minimal_single_commitment_params(proof(), txid(0))),
+            })
+            .unwrap_or_else(|error| panic!("zero unshield request should serialize: {error}"));
+        let nonzero_payload =
+            serialize_poi_json_rpc_request(&PoiJsonRpcRequest::SubmitSingleCommitmentProofs {
+                id: 1,
+                params: Box::new(minimal_single_commitment_params(proof(), txid(1))),
+            })
+            .unwrap_or_else(|error| panic!("nonzero unshield request should serialize: {error}"));
+
+        assert!(zero_payload.contains(r#""railgunTxidIfHasUnshield":"0x00""#));
+        assert!(nonzero_payload.contains(
+            r#""railgunTxidIfHasUnshield":"0x0000000000000000000000000000000000000000000000000000000000000001""#
+        ));
+    }
+
+    #[test]
+    fn submit_single_commitment_proofs_preserves_pi_b_coordinate_order() {
+        let ordered_proof = Groth16Proof::new(
+            ["1".to_owned(), "2".to_owned()],
+            [["3".to_owned(), "4".to_owned()], ["5".to_owned(), "6".to_owned()]],
+            ["7".to_owned(), "8".to_owned()],
+        );
+        let payload =
+            serialize_poi_json_rpc_request(&PoiJsonRpcRequest::SubmitSingleCommitmentProofs {
+                id: 1,
+                params: Box::new(minimal_single_commitment_params(ordered_proof, txid(1))),
+            })
+            .unwrap_or_else(|error| panic!("ordered proof request should serialize: {error}"));
+
+        assert!(payload.contains(
+            r#""snarkProof":{"pi_a":["1","2"],"pi_b":[["3","4"],["5","6"]],"pi_c":["7","8"]}"#
+        ));
+    }
+
+    #[test]
+    fn submit_single_commitment_proofs_sorts_poi_map_keys_deterministically() {
+        let list_a =
+            PoiListKey::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+                .unwrap_or_else(|error| panic!("fixture list key should parse: {error}"));
+        let list_b =
+            PoiListKey::parse("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+                .unwrap_or_else(|error| panic!("fixture list key should parse: {error}"));
+        let leaf_one =
+            TxidLeafHash::parse("1111111111111111111111111111111111111111111111111111111111111111")
+                .unwrap_or_else(|error| panic!("fixture leaf hash should parse: {error}"));
+        let leaf_two =
+            TxidLeafHash::parse("2222222222222222222222222222222222222222222222222222222222222222")
+                .unwrap_or_else(|error| panic!("fixture leaf hash should parse: {error}"));
+        let proof =
+            PreTransactionPoi::new(proof(), root(1), vec![root(2)], vec![blinded(3)], txid(4))
+                .unwrap_or_else(|error| {
+                    panic!("fixture pre-transaction POI should construct: {error}")
+                });
+        let mut pois = PreTransactionPoisPerTxidLeafPerList::default();
+        pois.insert(list_b, leaf_one, proof.clone());
+        pois.insert(list_a, leaf_two, proof.clone());
+        pois.insert(list_a, leaf_one, proof);
+
+        let params = single_commitment_params_with_pois(pois);
+        let payload =
+            serialize_poi_json_rpc_request(&PoiJsonRpcRequest::SubmitSingleCommitmentProofs {
+                id: 1,
+                params: Box::new(params),
+            })
+            .unwrap_or_else(|error| panic!("sorted pois request should serialize: {error}"));
+
+        let Some(pois_start) = payload.find("\"pois\":") else {
+            panic!("payload should contain the pois field");
+        };
+        let pois_payload = &payload[pois_start..];
+        let first_list_marker = format!("\"{list_a}\":{{");
+        let second_list_marker = format!("\"{list_b}\":{{");
+        let Some(first_list_index) = pois_payload.find(&first_list_marker) else {
+            panic!("payload should contain list A with a bare hex key");
+        };
+        let Some(second_list_index) = pois_payload.find(&second_list_marker) else {
+            panic!("payload should contain list B with a bare hex key");
+        };
+        assert!(first_list_index < second_list_index);
+
+        let first_list_payload = &pois_payload[first_list_index..second_list_index];
+        let leaf_one_marker =
+            r#""1111111111111111111111111111111111111111111111111111111111111111":{"#;
+        let leaf_two_marker =
+            r#""2222222222222222222222222222222222222222222222222222222222222222":{"#;
+        let Some(leaf_one_index) = first_list_payload.find(leaf_one_marker) else {
+            panic!("payload should contain leaf one with a bare hex key");
+        };
+        let Some(leaf_two_index) = first_list_payload.find(leaf_two_marker) else {
+            panic!("payload should contain leaf two with a bare hex key");
+        };
+        assert!(leaf_one_index < leaf_two_index);
+    }
+
+    #[test]
+    fn pois_per_list_params_require_lists_and_commitments() {
+        let Err(empty_lists) = PoiPoisPerListParams::new(chain_params(), Vec::new(), Vec::new())
+        else {
+            panic!("empty list keys should fail");
+        };
+        assert_eq!(
+            empty_lists,
+            PoiError::InvalidPoiJsonRpcRequest("ppoi_pois_per_list listKeys must not be empty")
+        );
+
+        let Err(empty_commitments) =
+            PoiPoisPerListParams::new(chain_params(), vec![list_key()], Vec::new())
+        else {
+            panic!("empty blinded commitments should fail");
+        };
+        assert_eq!(
+            empty_commitments,
+            PoiError::InvalidPoiJsonRpcRequest(
+                "ppoi_pois_per_list blindedCommitmentDatas must not be empty"
             )
         );
     }

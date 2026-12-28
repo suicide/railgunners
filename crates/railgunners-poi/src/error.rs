@@ -13,6 +13,8 @@ pub enum PoiError {
     UnknownPoiListType(String),
     /// A POI event type string was unknown.
     UnknownPoiEventType(String),
+    /// A blinded commitment type string was unknown.
+    UnknownBlindedCommitmentType(String),
     /// A required POI list field was empty or malformed.
     InvalidPoiListMetadata(&'static str),
     /// A POI proof-like payload was missing required data.
@@ -71,6 +73,9 @@ impl core::fmt::Display for PoiError {
             }
             Self::UnknownPoiEventType(event_type) => {
                 write!(formatter, "unknown POI event type: {event_type}")
+            }
+            Self::UnknownBlindedCommitmentType(commitment_type) => {
+                write!(formatter, "unknown blinded commitment type: {commitment_type}")
             }
             Self::MissingRequiredPreTransactionPois(_) => {
                 formatter.write_str("required pre-transaction POI bundle entries were missing")
