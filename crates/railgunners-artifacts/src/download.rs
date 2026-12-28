@@ -16,7 +16,7 @@ use crate::{
 
 const DEFAULT_GATEWAY_BASE_URL: &str = "https://ipfs-lb.com";
 const DEFAULT_STANDARD_CID: &str = "QmUsmnK4PFc7zDp2cmC4wBZxYLjNyRgWfs5GNcJJ2uLcpU";
-const DEFAULT_POI_CID: &str = "QmZrP9zaZw2LwErT2yA6VpMWm65UdToQiKj4DtStVsUJHr";
+const DEFAULT_POI_CID: &str = crate::layout::POI_ARTIFACT_CID;
 
 /// Remote artifact source configuration for canonical downloads.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -95,31 +95,35 @@ impl ArtifactRemoteSource {
         variant: &ArtifactVariant,
         backend: ArtifactBackend,
     ) -> ArtifactRemoteUrls {
-        let variant_string = variant.to_string();
-        let cid = if matches!(variant.family(), crate::CircuitFamily::Poi) {
-            self.poi_cid()
-        } else {
-            self.standard_cid()
-        };
-        let base = format!("{}/ipfs/{cid}/", self.gateway_base_url());
-
-        match variant.family() {
-            crate::CircuitFamily::Standard => ArtifactRemoteUrls {
-                zkey: format!("{base}circuits/{variant_string}/zkey.br"),
-                vkey: format!("{base}circuits/{variant_string}/vkey.json"),
-                wasm: backend
-                    .includes_wasm()
-                    .then(|| format!("{base}prover/snarkjs/{variant_string}.wasm.br")),
-                dat: backend
-                    .includes_dat()
-                    .then(|| format!("{base}prover/native/{variant_string}.dat.br")),
-            },
-            crate::CircuitFamily::Poi => ArtifactRemoteUrls {
-                zkey: format!("{base}{variant_string}/zkey.br"),
-                vkey: format!("{base}{variant_string}/vkey.json"),
-                wasm: backend.includes_wasm().then(|| format!("{base}{variant_string}/wasm.br")),
-                dat: backend.includes_dat().then(|| format!("{base}{variant_string}/dat.br")),
-            },
+        match variant {
+            ArtifactVariant::Standard(shape) => {
+                let variant_string = shape.to_string();
+                let base = format!("{}/ipfs/{}/", self.gateway_base_url(), self.standard_cid());
+                ArtifactRemoteUrls {
+                    zkey: format!("{base}circuits/{variant_string}/zkey.br"),
+                    vkey: format!("{base}circuits/{variant_string}/vkey.json"),
+                    wasm: backend
+                        .includes_wasm()
+                        .then(|| format!("{base}prover/snarkjs/{variant_string}.wasm.br")),
+                    dat: backend
+                        .includes_dat()
+                        .then(|| format!("{base}prover/native/{variant_string}.dat.br")),
+                }
+            }
+            ArtifactVariant::Poi(shape) => {
+                let circuit_dir = format!("{:02}x{:02}", shape.max_inputs(), shape.max_outputs());
+                let base = format!("{}/ipfs/{}/", self.gateway_base_url(), self.poi_cid());
+                ArtifactRemoteUrls {
+                    zkey: format!("{base}circuits/{circuit_dir}/zkey.br"),
+                    vkey: format!("{base}circuits/{circuit_dir}/vkey.json"),
+                    wasm: backend
+                        .includes_wasm()
+                        .then(|| format!("{base}prover/snarkjs/{circuit_dir}.wasm.br")),
+                    dat: backend
+                        .includes_dat()
+                        .then(|| format!("{base}prover/native-legacy/{circuit_dir}.dat.br")),
+                }
+            }
         }
     }
 }
@@ -691,32 +695,39 @@ mod tests {
     #[test]
     fn resolves_poi_remote_urls() {
         let source = ArtifactRemoteSource::canonical();
-        let Ok(variant) = resolve_poi_variant(3, 3) else {
-            panic!("expected supported POI shape 3x3");
-        };
 
-        let urls = source.resolve_urls(&variant, ArtifactBackend::Both);
+        for (max_inputs, max_outputs, circuit_dir) in [(3, 3, "03x03"), (13, 13, "13x13")] {
+            let Ok(variant) = resolve_poi_variant(max_inputs, max_outputs) else {
+                panic!("expected supported POI shape {max_inputs}x{max_outputs}");
+            };
 
-        assert_eq!(
-            urls.zkey_url(),
-            "https://ipfs-lb.com/ipfs/QmZrP9zaZw2LwErT2yA6VpMWm65UdToQiKj4DtStVsUJHr/POI_3x3/zkey.br"
-        );
-        assert_eq!(
-            urls.vkey_url(),
-            "https://ipfs-lb.com/ipfs/QmZrP9zaZw2LwErT2yA6VpMWm65UdToQiKj4DtStVsUJHr/POI_3x3/vkey.json"
-        );
-        assert_eq!(
-            urls.wasm_url(),
-            Some(
-                "https://ipfs-lb.com/ipfs/QmZrP9zaZw2LwErT2yA6VpMWm65UdToQiKj4DtStVsUJHr/POI_3x3/wasm.br"
-            )
-        );
-        assert_eq!(
-            urls.dat_url(),
-            Some(
-                "https://ipfs-lb.com/ipfs/QmZrP9zaZw2LwErT2yA6VpMWm65UdToQiKj4DtStVsUJHr/POI_3x3/dat.br"
-            )
-        );
+            let urls = source.resolve_urls(&variant, ArtifactBackend::Both);
+
+            assert_eq!(
+                urls.zkey_url(),
+                format!(
+                    "https://ipfs-lb.com/ipfs/QmZ2MyM6TKxffkv6stuo2hFwmUfs3q4xgMYN164Sje8new/circuits/{circuit_dir}/zkey.br"
+                )
+            );
+            assert_eq!(
+                urls.vkey_url(),
+                format!(
+                    "https://ipfs-lb.com/ipfs/QmZ2MyM6TKxffkv6stuo2hFwmUfs3q4xgMYN164Sje8new/circuits/{circuit_dir}/vkey.json"
+                )
+            );
+            assert_eq!(
+                urls.wasm_url().map(str::to_owned),
+                Some(format!(
+                    "https://ipfs-lb.com/ipfs/QmZ2MyM6TKxffkv6stuo2hFwmUfs3q4xgMYN164Sje8new/prover/snarkjs/{circuit_dir}.wasm.br"
+                ))
+            );
+            assert_eq!(
+                urls.dat_url().map(str::to_owned),
+                Some(format!(
+                    "https://ipfs-lb.com/ipfs/QmZ2MyM6TKxffkv6stuo2hFwmUfs3q4xgMYN164Sje8new/prover/native-legacy/{circuit_dir}.dat.br"
+                ))
+            );
+        }
     }
 
     #[test]

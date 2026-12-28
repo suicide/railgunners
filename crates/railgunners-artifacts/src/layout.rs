@@ -7,7 +7,7 @@ use crate::{
 };
 
 const STANDARD_ARTIFACT_ROOT: &str = "artifacts-v2.1";
-const POI_ARTIFACT_ROOT: &str = "artifacts-v2.1/poi-nov-2-23";
+pub(crate) const POI_ARTIFACT_CID: &str = "QmZ2MyM6TKxffkv6stuo2hFwmUfs3q4xgMYN164Sje8new";
 
 /// Canonical relative storage layout metadata for a resolved artifact variant.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -77,7 +77,9 @@ pub fn resolve_artifact_layout(variant: &ArtifactVariant) -> ArtifactLayout {
     let variant_string = variant.to_string();
     let directory = match variant.family() {
         CircuitFamily::Standard => PathBuf::from(STANDARD_ARTIFACT_ROOT).join(&variant_string),
-        CircuitFamily::Poi => PathBuf::from(POI_ARTIFACT_ROOT).join(&variant_string),
+        CircuitFamily::Poi => {
+            PathBuf::from(STANDARD_ARTIFACT_ROOT).join(POI_ARTIFACT_CID).join(&variant_string)
+        }
     };
 
     ArtifactLayout {
@@ -138,19 +140,25 @@ mod tests {
             panic!("expected supported POI shape 3x3");
         };
         assert_eq!(layout.variant_string(), "POI_3x3");
-        assert_eq!(layout.directory().to_string_lossy(), "artifacts-v2.1/poi-nov-2-23/POI_3x3");
+        assert_eq!(
+            layout.directory().to_string_lossy(),
+            "artifacts-v2.1/QmZ2MyM6TKxffkv6stuo2hFwmUfs3q4xgMYN164Sje8new/POI_3x3"
+        );
         assert_eq!(
             layout.zkey_path().to_string_lossy(),
-            "artifacts-v2.1/poi-nov-2-23/POI_3x3/zkey"
+            "artifacts-v2.1/QmZ2MyM6TKxffkv6stuo2hFwmUfs3q4xgMYN164Sje8new/POI_3x3/zkey"
         );
         assert_eq!(
             layout.vkey_path().to_string_lossy(),
-            "artifacts-v2.1/poi-nov-2-23/POI_3x3/vkey.json"
+            "artifacts-v2.1/QmZ2MyM6TKxffkv6stuo2hFwmUfs3q4xgMYN164Sje8new/POI_3x3/vkey.json"
         );
         assert_eq!(
             layout.wasm_path().to_string_lossy(),
-            "artifacts-v2.1/poi-nov-2-23/POI_3x3/wasm"
+            "artifacts-v2.1/QmZ2MyM6TKxffkv6stuo2hFwmUfs3q4xgMYN164Sje8new/POI_3x3/wasm"
         );
-        assert_eq!(layout.dat_path().to_string_lossy(), "artifacts-v2.1/poi-nov-2-23/POI_3x3/dat");
+        assert_eq!(
+            layout.dat_path().to_string_lossy(),
+            "artifacts-v2.1/QmZ2MyM6TKxffkv6stuo2hFwmUfs3q4xgMYN164Sje8new/POI_3x3/dat"
+        );
     }
 }

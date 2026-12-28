@@ -144,15 +144,15 @@ mod tests {
 
         assert_eq!(
             hashes.zkey(),
-            "667984c51df2122956107c11c3c606e4e4688f70fb25515b9388cbd5140e48b3"
+            "a128e273f8a7b9fa9e04e17da079b89a57e416db845864d0d5c88570564a2066"
         );
         assert_eq!(
             hashes.wasm(),
-            "831aad53c05d19f9854ed27429610da724fbdf9e1e7023aa7a90666f50b0da78"
+            "b82a6d545d94cb774592b652b3d6b3d73f032eac946119b5de631d0609da7cbe"
         );
         assert_eq!(
             hashes.dat(),
-            "8f6dff99544025e4af4631be91599194ad680cb54f5242bf09779781d7fc4ee1"
+            "bf2fdf064bfba797fc905f2aab57cf7852edda30e07697bddc7ffe91aa95755e"
         );
     }
 }

@@ -874,27 +874,58 @@ struct SepoliaRequest {
 
 #[test]
 fn mined_sepolia_request_verifies_from_calldata() {
-    let request: SepoliaRequest =
-        serde_json::from_str(include_str!("../../testdata/sepolia/unshield_common.json"))
-            .unwrap_or_else(|error| panic!("Sepolia request should parse: {error}"));
-    let call = decode(&decode_hex_bytes(&request.calldata))
-        .unwrap_or_else(|error| panic!("Sepolia calldata should decode: {error}"));
-    let ids = call
-        .v2_transaction_ids()
-        .unwrap_or_else(|error| panic!("txids should derive: {error}"))
-        .unwrap_or_else(|| panic!("V2 calldata should expose transaction ids"));
     let verifier = PreTransactionPoiVerifier::new()
         .unwrap_or_else(|error| panic!("keys should prepare: {error}"));
-    let entries =
-        request.bundle.values().next().unwrap_or_else(|| panic!("bundle should have a list"));
 
-    assert_eq!(ids.len(), entries.len());
-    for id in ids {
-        let leaf = derive_pre_transaction_poi_leaf_hash(id)
-            .unwrap_or_else(|error| panic!("leaf should derive: {error}"));
-        let entry = entries
-            .get(&hex::encode(leaf.hash().as_bytes()))
-            .unwrap_or_else(|| panic!("bundle should hold the derived leaf"));
-        assert_eq!(verifier.verify(id, &engine_proof_to_pre_tx_poi(entry)), Ok(()));
+    let cases = [
+        (
+            "unshield_tx7702.json",
+            include_str!("../../testdata/sepolia/unshield_tx7702.json"),
+            &[(9_usize, 3_usize)][..],
+        ),
+        (
+            "multi_pure_unshield.json",
+            include_str!("../../testdata/sepolia/multi_pure_unshield.json"),
+            &[(1, 2), (1, 1)][..],
+        ),
+        (
+            "unshield_common.json",
+            include_str!("../../testdata/sepolia/unshield_common.json"),
+            &[(1, 3)][..],
+        ),
+    ];
+
+    for (name, raw, expected_counts) in cases {
+        let request: SepoliaRequest = serde_json::from_str(raw)
+            .unwrap_or_else(|error| panic!("{name}: Sepolia request should parse: {error}"));
+        let call = decode(&decode_hex_bytes(&request.calldata))
+            .unwrap_or_else(|error| panic!("{name}: Sepolia calldata should decode: {error}"));
+        let ids = call
+            .v2_transaction_ids()
+            .unwrap_or_else(|error| panic!("{name}: txids should derive: {error}"))
+            .unwrap_or_else(|| panic!("{name}: V2 calldata should expose transaction ids"));
+        let counts: Vec<(usize, usize)> =
+            ids.iter().map(|id| (id.nullifier_count(), id.commitment_count())).collect();
+        assert_eq!(counts, expected_counts, "{name}: nullifier and commitment counts");
+
+        let entries = request
+            .bundle
+            .values()
+            .next()
+            .unwrap_or_else(|| panic!("{name}: bundle should have a list"));
+        assert_eq!(ids.len(), entries.len(), "{name}: bundle entry count");
+
+        for id in ids {
+            let leaf = derive_pre_transaction_poi_leaf_hash(id)
+                .unwrap_or_else(|error| panic!("{name}: leaf should derive: {error}"));
+            let entry = entries
+                .get(&hex::encode(leaf.hash().as_bytes()))
+                .unwrap_or_else(|| panic!("{name}: bundle should hold the derived leaf"));
+            assert_eq!(
+                verifier.verify(id, &engine_proof_to_pre_tx_poi(entry)),
+                Ok(()),
+                "{name}: mined proof should verify"
+            );
+        }
     }
 }
